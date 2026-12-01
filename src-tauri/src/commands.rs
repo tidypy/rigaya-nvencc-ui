@@ -3,6 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
@@ -10,13 +14,15 @@ use tauri_plugin_shell::ShellExt;
 
 use crate::cli_builder::{
     build_nvencc_args, build_preview_response, compute_sample_window, extrapolate_estimated_size,
-     SampleSpec, BYTES_PER_MIB, DEFAULT_SAMPLE_FRAMES,
+    summarize_applied_upgrades, SampleSpec, BYTES_PER_MIB, DEFAULT_SAMPLE_FRAMES,
 };
 use crate::models::{
     CliPreviewResponse, EncodeConfig, EncodeFinishedEvent, EncodeLogEvent, JobKind,
     RateControlMode, SidecarStatus, SizeEstimateResult, VideoMetadata,
 };
-use crate::telemetry::{parse_ffprobe_json, parse_nvencc_progress_line, split_stderr_lines};
+use crate::telemetry::{
+    parse_ffprobe_json, parse_nvencc_progress_line, parse_nvencc_summary_line, split_stderr_lines,
+};
 
 static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -107,6 +113,14 @@ impl Drop for TempFileGuard {
             let _ = fs::remove_file(&self.0);
         }
     }
+}
+
+#[derive(Default)]
+struct PipelineRunStats {
+    was_cancelled: bool,
+    encoded_frames: Option<u64>,
+    avg_fps: Option<f64>,
+    last_progress_frames: Option<u64>,
 }
 
 fn resolve_execution_dirs(app: &AppHandle) -> (Option<PathBuf>, String) {
@@ -211,6 +225,43 @@ pub fn preview_cli(config: EncodeConfig) -> CliPreviewResponse {
 }
 
 #[tauri::command]
+pub fn reveal_in_explorer(target_path: String) -> Result<(), String> {
+    let trimmed = target_path.trim();
+    if trimmed.is_empty() {
+        return Err("No path provided.".to_string());
+    }
+    let path = Path::new(trimmed);
+
+    #[cfg(target_os = "windows")]
+    {
+        if path.is_file() {
+            let win_path = path.to_string_lossy().replace('/', "\\");
+            std::process::Command::new("explorer.exe")
+                .raw_arg(format!("/select,\"{win_path}\""))
+                .spawn()
+                .map_err(|e| format!("Failed to open Windows Explorer: {e}"))?;
+            return Ok(());
+        }
+
+        let dir = if path.is_dir() {
+            Some(path)
+        } else {
+            path.parent().filter(|p| p.is_dir())
+        };
+
+        if let Some(valid_dir) = dir {
+            std::process::Command::new("explorer.exe")
+                .arg(valid_dir.as_os_str())
+                .spawn()
+                .map_err(|e| format!("Failed to open output folder: {e}"))?;
+            return Ok(());
+        }
+    }
+
+    Err(format!("Path does not exist on disk: {trimmed}"))
+}
+
+#[tauri::command]
 pub async fn probe_video(app: AppHandle, file_path: String) -> Result<VideoMetadata, String> {
     let trimmed = file_path.trim();
     if trimmed.is_empty() {
@@ -269,7 +320,7 @@ async fn execute_nvencc_pipeline(
     args: Vec<String>,
     job_kind: JobKind,
     expected_total_frames: Option<u64>,
-) -> Result<(bool, Vec<String>), String> {
+) -> Result<PipelineRunStats, String> {
     let (exe_dir, augmented_path) = resolve_execution_dirs(app);
     verify_sidecar_not_stub(exe_dir.as_deref(), "NVEncC64")?;
 
@@ -299,14 +350,21 @@ async fn execute_nvencc_pipeline(
     let mut recent_logs: Vec<String> = Vec::with_capacity(24);
     let mut exit_code: Option<i32> = None;
     let mut stream_error: Option<String> = None;
+    let mut stats = PipelineRunStats::default();
 
     while let Some(event) = rx.recv().await {
         match event {
             CommandEvent::Stderr(bytes) | CommandEvent::Stdout(bytes) => {
                 for line in split_stderr_lines(&bytes) {
+                    if let Some((frames, fps)) = parse_nvencc_summary_line(&line) {
+                        stats.encoded_frames = Some(frames);
+                        stats.avg_fps = Some(fps);
+                    }
+
                     if let Some(progress) =
                         parse_nvencc_progress_line(&line, job_kind, expected_total_frames)
                     {
+                        stats.last_progress_frames = Some(progress.frames_done);
                         let _ = app.emit("encode-progress", &progress);
                     } else {
                         let _ = app.emit(
@@ -337,7 +395,8 @@ async fn execute_nvencc_pipeline(
     manager.clear_if_matches(job_id);
 
     if cancelled_flag.load(Ordering::SeqCst) {
-        return Ok((true, recent_logs));
+        stats.was_cancelled = true;
+        return Ok(stats);
     }
 
     if let Some(err) = stream_error {
@@ -345,7 +404,7 @@ async fn execute_nvencc_pipeline(
     }
 
     match exit_code {
-        Some(0) => Ok((false, recent_logs)),
+        Some(0) => Ok(stats),
         other => {
             let tail = if recent_logs.is_empty() {
                 "No stderr details captured.".to_string()
@@ -407,18 +466,25 @@ pub async fn estimate_size(
     };
 
     let manager = state.inner().clone();
-    let (was_cancelled, _) =
+    let run_stats =
         execute_nvencc_pipeline(&app, &manager, args, JobKind::Estimate, expected_out_frames)
             .await?;
 
-    if was_cancelled {
+    if run_stats.was_cancelled {
         let _ = app.emit(
             "encode-finished",
             &EncodeFinishedEvent {
                 job_kind: JobKind::Estimate,
                 status: "cancelled".to_string(),
                 output_path: None,
+                source_size_mb: config.source_size_mb,
                 output_size_mb: None,
+                compression_ratio_pct: None,
+                elapsed_secs: None,
+                avg_fps: None,
+                encoded_frames: None,
+                realtime_speed_x: None,
+                applied_upgrades: Vec::new(),
                 message: "Size estimation sample cancelled.".to_string(),
             },
         );
@@ -455,7 +521,7 @@ pub async fn estimate_size(
         sample_duration_secs: (actual_sample_secs * 100.0).round() / 100.0,
         seek_midpoint_secs: (seek_secs * 100.0).round() / 100.0,
         sample_frames,
-        estimated_video_kbps: (est_kbps * 10.0).round() / 10.0,
+        estimated_video_kbps: (est_kbps * 10.0).round() / 100.0 * 10.0,
     };
 
     let _ = app.emit(
@@ -464,7 +530,14 @@ pub async fn estimate_size(
             job_kind: JobKind::Estimate,
             status: "completed".to_string(),
             output_path: None,
+            source_size_mb: config.source_size_mb,
             output_size_mb: Some(result.projected_total_mb),
+            compression_ratio_pct: None,
+            elapsed_secs: None,
+            avg_fps: run_stats.avg_fps,
+            encoded_frames: run_stats.encoded_frames,
+            realtime_speed_x: None,
+            applied_upgrades: Vec::new(),
             message: format!("Estimated output size: {:.2} MB", result.projected_total_mb),
         },
     );
@@ -484,6 +557,14 @@ pub async fn run_encode(
         );
     }
 
+    let out_path = Path::new(config.output_path.trim());
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create output folder {}: {e}", parent.display()))?;
+        }
+    }
+
     let (args, _) = build_nvencc_args(&config, None)?;
 
     let expected_total_frames = match (config.source_duration_secs, config.source_fps) {
@@ -498,13 +579,20 @@ pub async fn run_encode(
         _ => None,
     };
 
+    let source_size_mb = config.source_size_mb.or_else(|| {
+        Path::new(config.input_path.trim())
+            .metadata()
+            .ok()
+            .map(|m| ((m.len() as f64) / BYTES_PER_MIB * 100.0).round() / 100.0)
+    });
+
+    let started_at = Instant::now();
     let manager = state.inner().clone();
+
     match execute_nvencc_pipeline(&app, &manager, args, JobKind::Encode, expected_total_frames)
         .await
     {
-        Ok((true, _)) => {
-            // Remove incomplete output file on user cancellation
-            let out_path = Path::new(config.output_path.trim());
+        Ok(stats) if stats.was_cancelled => {
             if out_path.exists() {
                 let _ = fs::remove_file(out_path);
             }
@@ -512,27 +600,69 @@ pub async fn run_encode(
                 job_kind: JobKind::Encode,
                 status: "cancelled".to_string(),
                 output_path: None,
+                source_size_mb,
                 output_size_mb: None,
+                compression_ratio_pct: None,
+                elapsed_secs: None,
+                avg_fps: None,
+                encoded_frames: None,
+                realtime_speed_x: None,
+                applied_upgrades: Vec::new(),
                 message: "Hardware encode cancelled; GPU resources released.".to_string(),
             };
             let _ = app.emit("encode-finished", &finished);
             Ok(finished)
         }
-        Ok((false, _)) => {
-            let out_path = Path::new(config.output_path.trim());
+        Ok(stats) => {
+            let elapsed_secs = ((started_at.elapsed().as_secs_f64()) * 10.0).round() / 10.0;
             let out_mb = out_path
                 .metadata()
                 .ok()
                 .map(|m| ((m.len() as f64) / BYTES_PER_MIB * 100.0).round() / 100.0);
 
+            let compression_ratio_pct = match (source_size_mb, out_mb) {
+                (Some(src), Some(out)) if src > 0.0 => {
+                    Some(((out / src) * 100.0 * 10.0).round() / 10.0)
+                }
+                _ => None,
+            };
+
+            let encoded_frames = stats.encoded_frames.or(stats.last_progress_frames);
+            let avg_fps = stats.avg_fps.or_else(|| {
+                encoded_frames.and_then(|f| {
+                    if elapsed_secs > 0.0 {
+                        Some(((f as f64) / elapsed_secs * 10.0).round() / 10.0)
+                    } else {
+                        None
+                    }
+                })
+            });
+
+            let realtime_speed_x = config.source_duration_secs.and_then(|dur| {
+                if dur > 0.0 && elapsed_secs > 0.0 {
+                    Some(((dur / elapsed_secs) * 10.0).round() / 10.0)
+                } else {
+                    None
+                }
+            });
+
+            let applied_upgrades = summarize_applied_upgrades(&config);
+
             let finished = EncodeFinishedEvent {
                 job_kind: JobKind::Encode,
                 status: "completed".to_string(),
                 output_path: Some(config.output_path.clone()),
+                source_size_mb,
                 output_size_mb: out_mb,
+                compression_ratio_pct,
+                elapsed_secs: Some(elapsed_secs),
+                avg_fps,
+                encoded_frames,
+                realtime_speed_x,
+                applied_upgrades,
                 message: match out_mb {
-                    Some(mb) => format!("Hardware render complete ({mb:.2} MB)."),
-                    None => "Hardware render complete.".to_string(),
+                    Some(mb) => format!("Hardware render complete in {elapsed_secs:.1}s ({mb:.2} MB)."),
+                    None => format!("Hardware render complete in {elapsed_secs:.1}s."),
                 },
             };
             let _ = app.emit("encode-finished", &finished);
@@ -543,7 +673,14 @@ pub async fn run_encode(
                 job_kind: JobKind::Encode,
                 status: "error".to_string(),
                 output_path: None,
+                source_size_mb,
                 output_size_mb: None,
+                compression_ratio_pct: None,
+                elapsed_secs: None,
+                avg_fps: None,
+                encoded_frames: None,
+                realtime_speed_x: None,
+                applied_upgrades: Vec::new(),
                 message: err.clone(),
             };
             let _ = app.emit("encode-finished", &finished);

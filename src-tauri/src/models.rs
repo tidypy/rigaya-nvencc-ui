@@ -51,7 +51,7 @@ pub enum FrameGenBackend {
     NvvfxFramegen,
 }
 
-/// Perceptual sharpening filter paired with `--vpp-degrain`.
+/// Perceptual sharpening filter.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SharpenFilter {
@@ -68,12 +68,13 @@ pub struct EncodeConfig {
     pub input_path: String,
     pub output_path: String,
 
-    /// Optional probed source dimensions for explicit 1x native RTX VSR passthrough
+    /// Optional probed source metadata for 1x native VSR passthrough & KPI calculation
     pub source_width: Option<u32>,
     pub source_height: Option<u32>,
     pub source_duration_secs: Option<f64>,
     pub source_fps: Option<f64>,
     pub source_audio_kbps: Option<f64>,
+    pub source_size_mb: Option<f64>,
     pub has_audio: bool,
 
     /// Rate control
@@ -93,8 +94,12 @@ pub struct EncodeConfig {
     pub frame_doubling_enabled: bool,
     pub frame_gen_backend: FrameGenBackend,
 
-    pub texturize_enabled: bool,
+    /// Split texture / noise / grain controls
+    pub degrain_enabled: bool,
+    pub sharpen_enabled: bool,
     pub sharpen_filter: SharpenFilter,
+    pub organic_grain_enabled: bool,
+    pub grain_dither_strength: u8,
 }
 
 /// CLI preview response returned to the UI so the frontend always displays
@@ -152,14 +157,21 @@ pub struct EncodeLogEvent {
     pub line: String,
 }
 
-/// Completion notification emitted on `"encode-finished"`.
+/// Completion notification and post-render KPI summary emitted on `"encode-finished"`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct EncodeFinishedEvent {
     pub job_kind: JobKind,
     pub status: String,
     pub output_path: Option<String>,
+    pub source_size_mb: Option<f64>,
     pub output_size_mb: Option<f64>,
+    pub compression_ratio_pct: Option<f64>,
+    pub elapsed_secs: Option<f64>,
+    pub avg_fps: Option<f64>,
+    pub encoded_frames: Option<u64>,
+    pub realtime_speed_x: Option<f64>,
+    pub applied_upgrades: Vec<String>,
     pub message: String,
 }
 

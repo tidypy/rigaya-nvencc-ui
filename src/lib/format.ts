@@ -18,15 +18,37 @@ export function isSupportedVideoPath(filePath: string): boolean {
   return SUPPORTED_VIDEO_EXTENSIONS.includes(ext);
 }
 
-export function deriveDefaultOutputPath(inputPath: string): string {
+export function deriveDefaultOutputPath(
+  inputPath: string,
+  customOutputDir?: string,
+  existingExt?: string,
+): string {
   const trimmed = inputPath.trim();
   if (!trimmed) return "";
+
+  const lastSep = Math.max(trimmed.lastIndexOf("\\"), trimmed.lastIndexOf("/"));
+  const fileName = lastSep >= 0 ? trimmed.slice(lastSep + 1) : trimmed;
+  const sourceDir = lastSep >= 0 ? trimmed.slice(0, lastSep) : "";
+
+  const lastDot = fileName.lastIndexOf(".");
+  const stem = lastDot > 0 ? fileName.slice(0, lastDot) : fileName;
+  const ext = existingExt || "mkv";
+
+  const targetDir = (customOutputDir?.trim() || sourceDir).replace(/[\\/]+$/, "");
+  if (targetDir) {
+    return `${targetDir}\\${stem}_rtx_av1.${ext}`;
+  }
+  return `${stem}_rtx_av1.${ext}`;
+}
+
+export function extractOutputExtension(outputPath: string): string {
+  const trimmed = outputPath.trim();
   const lastSep = Math.max(trimmed.lastIndexOf("\\"), trimmed.lastIndexOf("/"));
   const lastDot = trimmed.lastIndexOf(".");
-  if (lastDot > lastSep) {
-    return `${trimmed.slice(0, lastDot)}_rtx_av1.mkv`;
+  if (lastDot > lastSep + 1) {
+    return trimmed.slice(lastDot + 1).toLowerCase();
   }
-  return `${trimmed}_rtx_av1.mkv`;
+  return "mkv";
 }
 
 export function formatDuration(totalSeconds: number): string {

@@ -30,6 +30,7 @@ export interface EncodeConfig {
   sourceDurationSecs: number | null;
   sourceFps: number | null;
   sourceAudioKbps: number | null;
+  sourceSizeMb: number | null;
   hasAudio: boolean;
   rateMode: RateControlMode;
   targetSizeMb: number;
@@ -41,8 +42,11 @@ export interface EncodeConfig {
   mpdecimateEnabled: boolean;
   frameDoublingEnabled: boolean;
   frameGenBackend: FrameGenBackend;
-  texturizeEnabled: boolean;
+  degrainEnabled: boolean;
+  sharpenEnabled: boolean;
   sharpenFilter: SharpenFilter;
+  organicGrainEnabled: boolean;
+  grainDitherStrength: number;
 }
 
 export interface CliPreviewResponse {
@@ -83,7 +87,14 @@ export interface EncodeFinishedEvent {
   jobKind: JobKind;
   status: "completed" | "cancelled" | "error" | string;
   outputPath: string | null;
+  sourceSizeMb: number | null;
   outputSizeMb: number | null;
+  compressionRatioPct: number | null;
+  elapsedSecs: number | null;
+  avgFps: number | null;
+  encodedFrames: number | null;
+  realtimeSpeedX: number | null;
+  appliedUpgrades: string[];
   message: string;
 }
 

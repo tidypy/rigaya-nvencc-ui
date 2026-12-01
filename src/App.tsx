@@ -6,24 +6,30 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
   AlertTriangle,
+  Award,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Copy,
   Cpu,
+  ExternalLink,
   FileVideo,
   Film,
+  FolderInput,
   FolderOpen,
   Gauge,
   HardDrive,
+  HelpCircle,
   Layers,
   Loader2,
   Moon,
   Palette,
   Play,
   RefreshCw,
+  RotateCcw,
   Scissors,
+  Sliders,
   Sparkles,
   Square,
   Sun,
@@ -33,6 +39,7 @@ import {
 } from "lucide-react";
 import {
   deriveDefaultOutputPath,
+  extractOutputExtension,
   formatDuration,
   formatMb,
   isSupportedVideoPath,
@@ -61,6 +68,12 @@ import type {
 } from "./types";
 
 const KILOBITS_PER_MIB = 8_388.608;
+
+const GRAIN_PRESETS: { label: string; value: number; hint: string }[] = [
+  { label: "Subtle (8)", value: 8, hint: "Stops dark-scene color banding with nearly invisible dither." },
+  { label: "Natural (14)", value: 14, hint: "Cures AV1's waxy/plush skin look with balanced organic texture." },
+  { label: "Cinema (22)", value: 22, hint: "Adds crisp 35mm-style animated film grain across flat surfaces." },
+];
 
 export default function App() {
   // Theme state (persisted in localStorage, supports Dark/Light quick toggle + 5 presets)
@@ -92,9 +105,11 @@ export default function App() {
     }
   };
 
-  // Media intake & metadata state
+  // Media intake, output folder & metadata state
+  // (Kept strictly in session memory so private folder/video paths are never written to disk)
   const [metadata, setMetadata] = useState<VideoMetadata | null>(null);
   const [inputPath, setInputPath] = useState<string>("");
+  const [customOutputFolder, setCustomOutputFolder] = useState<string>("");
   const [outputPath, setOutputPath] = useState<string>("");
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [isProbing, setIsProbing] = useState<boolean>(false);
@@ -107,8 +122,13 @@ export default function App() {
   const [mpdecimateEnabled, setMpdecimateEnabled] = useState<boolean>(false);
   const [frameDoublingEnabled, setFrameDoublingEnabled] = useState<boolean>(false);
   const [frameGenBackend, setFrameGenBackend] = useState<FrameGenBackend>("ofa_fruc");
-  const [texturizeEnabled, setTexturizeEnabled] = useState<boolean>(false);
+
+  // Split Denoise, Sharpening & Organic Grain/Deband controls
+  const [degrainEnabled, setDegrainEnabled] = useState<boolean>(false);
+  const [sharpenEnabled, setSharpenEnabled] = useState<boolean>(false);
   const [sharpenFilter, setSharpenFilter] = useState<SharpenFilter>("cas");
+  const [organicGrainEnabled, setOrganicGrainEnabled] = useState<boolean>(false);
+  const [grainDitherStrength, setGrainDitherStrength] = useState<number>(14);
 
   // Rate control & estimator state
   const [rateMode, setRateMode] = useState<RateControlMode>("qvbr");
@@ -127,9 +147,10 @@ export default function App() {
   const [copiedCli, setCopiedCli] = useState<boolean>(false);
   const [logsExpanded, setLogsExpanded] = useState<boolean>(false);
 
-  // Active execution & live telemetry state
+  // Active execution, live telemetry & post-render KPI summary state
   const [activeJob, setActiveJob] = useState<JobKind | null>(null);
   const [progress, setProgress] = useState<EncodeProgressEvent | null>(null);
+  const [completedKpi, setCompletedKpi] = useState<EncodeFinishedEvent | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
   const [statusBanner, setStatusBanner] = useState<{
     tone: "success" | "error" | "info";
@@ -139,6 +160,8 @@ export default function App() {
 
   const logEndRef = useRef<HTMLDivElement | null>(null);
   const themeDropdownRef = useRef<HTMLDivElement | null>(null);
+  const customOutputFolderRef = useRef<string>("");
+  customOutputFolderRef.current = customOutputFolder;
 
   // Close theme menu on outside click
   useEffect(() => {
@@ -164,6 +187,7 @@ export default function App() {
       sourceDurationSecs: metadata?.durationSecs ?? null,
       sourceFps: metadata?.fps ?? null,
       sourceAudioKbps: metadata?.audioBitrateKbps ?? null,
+      sourceSizeMb: metadata?.fileSizeMb ?? null,
       hasAudio: metadata?.hasAudio ?? true,
       rateMode,
       targetSizeMb,
@@ -175,8 +199,11 @@ export default function App() {
       mpdecimateEnabled,
       frameDoublingEnabled,
       frameGenBackend,
-      texturizeEnabled,
+      degrainEnabled,
+      sharpenEnabled,
       sharpenFilter,
+      organicGrainEnabled,
+      grainDitherStrength,
     }),
     [
       inputPath,
@@ -192,8 +219,11 @@ export default function App() {
       mpdecimateEnabled,
       frameDoublingEnabled,
       frameGenBackend,
-      texturizeEnabled,
+      degrainEnabled,
+      sharpenEnabled,
       sharpenFilter,
+      organicGrainEnabled,
+      grainDitherStrength,
     ],
   );
 
@@ -210,8 +240,11 @@ export default function App() {
     mpdecimateEnabled,
     frameDoublingEnabled,
     frameGenBackend,
-    texturizeEnabled,
+    degrainEnabled,
+    sharpenEnabled,
     sharpenFilter,
+    organicGrainEnabled,
+    grainDitherStrength,
   ]);
 
   const refreshSidecarStatus = useCallback(async () => {
@@ -272,9 +305,16 @@ export default function App() {
     if (!clean) return;
 
     setInputPath(clean);
-    setOutputPath(deriveDefaultOutputPath(clean));
+    setOutputPath((prev) =>
+      deriveDefaultOutputPath(
+        clean,
+        customOutputFolderRef.current,
+        prev ? extractOutputExtension(prev) : "mkv",
+      ),
+    );
     setStatusBanner(null);
     setEstimateResult(null);
+    setCompletedKpi(null);
     setProgress(null);
 
     if (!isTauri()) return;
@@ -357,7 +397,7 @@ export default function App() {
         if (fin.status === "cancelled") {
           setStatusBanner({ tone: "info", text: fin.message });
         } else if (fin.status === "completed" && fin.jobKind === "encode") {
-          setStatusBanner({ tone: "success", text: fin.message });
+          setCompletedKpi(fin);
         }
       });
       if (disposed) {
@@ -401,10 +441,37 @@ export default function App() {
     }
   };
 
-  const handleBrowseOutput = async () => {
+  const handleChooseOutputFolder = async () => {
+    if (!isTauri() || activeJob) return;
+    const selectedDir = await open({
+      directory: true,
+      multiple: false,
+      title: "Select Default Output Folder",
+      defaultPath: customOutputFolder || undefined,
+    });
+    if (typeof selectedDir === "string" && selectedDir) {
+      setCustomOutputFolder(selectedDir);
+      if (inputPath) {
+        setOutputPath((prev) =>
+          deriveDefaultOutputPath(inputPath, selectedDir, extractOutputExtension(prev)),
+        );
+      }
+    }
+  };
+
+  const handleResetOutputFolderToSource = () => {
+    setCustomOutputFolder("");
+    if (inputPath) {
+      setOutputPath((prev) =>
+        deriveDefaultOutputPath(inputPath, "", extractOutputExtension(prev)),
+      );
+    }
+  };
+
+  const handleBrowseOutputFile = async () => {
     if (!isTauri() || activeJob) return;
     const chosen = await save({
-      title: "Choose Encoded Output Path",
+      title: "Choose Encoded Output File",
       defaultPath: outputPath || "output_rtx_av1.mkv",
       filters: [
         { name: "Matroska Video (.mkv)", extensions: ["mkv"] },
@@ -413,6 +480,15 @@ export default function App() {
     });
     if (chosen) {
       setOutputPath(chosen);
+    }
+  };
+
+  const handleRevealInExplorer = async (target: string | null) => {
+    if (!isTauri() || !target) return;
+    try {
+      await invoke("reveal_in_explorer", { targetPath: target });
+    } catch (err) {
+      setStatusBanner({ tone: "error", text: String(err) });
     }
   };
 
@@ -479,14 +555,18 @@ export default function App() {
     }
 
     setStatusBanner(null);
+    setCompletedKpi(null);
     setLogs([]);
     setProgress(null);
     setActiveJob("encode");
 
     try {
-      await invoke<EncodeFinishedEvent>("run_encode", {
+      const fin = await invoke<EncodeFinishedEvent>("run_encode", {
         config: encodeConfig,
       });
+      if (fin.status === "completed") {
+        setCompletedKpi(fin);
+      }
     } catch (err) {
       const msg = String(err);
       if (!msg.toLowerCase().includes("cancelled")) {
@@ -506,7 +586,6 @@ export default function App() {
     }
   };
 
-  // Computed audio budget helper for Mode A display
   const audioBudgetMb = useMemo(() => {
     if (!metadata || !metadata.hasAudio || metadata.durationSecs <= 0) return 0;
     return (metadata.audioBitrateKbps * metadata.durationSecs) / KILOBITS_PER_MIB;
@@ -726,28 +805,79 @@ export default function App() {
           </div>
         )}
 
-        {/* Top Row: Source Media Intake + Metadata | Rate Control & Size Estimator */}
+        {/* Top Row: Source Media + Enhancements | Rate Control + Telemetry + KPI Card */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          {/* Left Column (7 cols): Source Intake + Enhancements */}
+          {/* Left Column (7 cols): Source Intake + Output Folder + Enhancements */}
           <div className="lg:col-span-7 flex flex-col gap-4">
-            {/* 1. Media Intake & Probed Source Specs */}
+            {/* 1. Media Intake, Output Folder & Probed Source Specs */}
             <section className="rounded-2xl border theme-panel p-4 flex flex-col gap-3.5 shadow-xs">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div className="flex items-center gap-2">
                   <Film className="w-4 h-4 theme-accent-icon" />
                   <h2 className="text-xs font-semibold uppercase tracking-wider theme-text-secondary">
-                    Source Media &amp; Inspection
+                    Source Media &amp; Output Destination
                   </h2>
                 </div>
-                <button
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => void handleBrowseInput()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border theme-control disabled:opacity-50 transition-colors cursor-pointer"
-                >
-                  <FolderOpen className="w-3.5 h-3.5 theme-accent-icon" />
-                  Select Video...
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => void handleChooseOutputFolder()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border theme-control disabled:opacity-50 transition-colors cursor-pointer"
+                    title="Choose a target folder where all rendered videos will be saved"
+                  >
+                    <FolderInput className="w-3.5 h-3.5 theme-accent-icon" />
+                    Choose Output Folder...
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => void handleBrowseInput()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border theme-control disabled:opacity-50 transition-colors cursor-pointer"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 theme-accent-icon" />
+                    Select Video...
+                  </button>
+                </div>
+              </div>
+
+              {/* Output Folder Indicator Strip */}
+              <div className="rounded-xl theme-inset border px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                <div className="min-w-0 flex items-center gap-2">
+                  <span className="text-[10px] uppercase tracking-wider theme-text-muted shrink-0">
+                    Output Folder:
+                  </span>
+                  <span
+                    className="font-mono truncate theme-text-primary"
+                    title={customOutputFolder || "Saves beside the source video file"}
+                  >
+                    {customOutputFolder || "Same folder as source clip"}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {customOutputFolder && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void handleRevealInExplorer(customOutputFolder)}
+                        className="px-2 py-0.5 rounded-md text-[11px] border theme-control cursor-pointer"
+                        title="Open this output folder in Windows Explorer"
+                      >
+                        Open
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={handleResetOutputFolderToSource}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] border theme-control cursor-pointer"
+                        title="Reset back to saving in the same folder as each source video"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        Same as Source
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
 
               {/* Drop Target / File Paths */}
@@ -756,7 +886,7 @@ export default function App() {
                   type="button"
                   disabled={isBusy}
                   onClick={() => void handleBrowseInput()}
-                  className="w-full rounded-xl border border-dashed theme-inset hover:opacity-95 py-6 px-4 flex flex-col items-center justify-center gap-1.5 transition-all cursor-pointer group"
+                  className="w-full rounded-xl border border-dashed theme-inset hover:opacity-95 py-5 px-4 flex flex-col items-center justify-center gap-1.5 transition-all cursor-pointer group"
                 >
                   <FileVideo className="w-7 h-7 theme-text-muted group-hover:scale-105 transition-transform" />
                   <span className="text-xs font-medium theme-text-primary">
@@ -788,7 +918,7 @@ export default function App() {
                   <div className="pt-2 border-t border-[var(--border-subtle)] flex items-center gap-2">
                     <div className="flex-1 min-w-0">
                       <label className="text-[10px] uppercase tracking-wider theme-text-muted block mb-0.5">
-                        Output Destination (.mkv / .mp4)
+                        Output File Path (.mkv / .mp4)
                       </label>
                       <input
                         type="text"
@@ -801,8 +931,9 @@ export default function App() {
                     <button
                       type="button"
                       disabled={isBusy}
-                      onClick={() => void handleBrowseOutput()}
+                      onClick={() => void handleBrowseOutputFile()}
                       className="mt-4 px-2.5 py-1 rounded-lg text-xs border theme-control shrink-0 cursor-pointer"
+                      title="Pick a custom output file name or switch between .mkv and .mp4"
                     >
                       Save As...
                     </button>
@@ -876,6 +1007,7 @@ export default function App() {
                   <h2 className="text-xs font-semibold uppercase tracking-wider theme-text-secondary">
                     RTX Hardware VPP Enhancements
                   </h2>
+                  <InfoTip text="Every filter below runs 100% inside NVIDIA GPU VRAM—no slow CPU frame copying. Hover any (?) icon for plain-English guidance on when to turn an option ON or OFF." />
                 </div>
                 <span className="text-[11px] theme-text-muted font-mono">
                   10-Bit AV1 · --preset p7
@@ -889,59 +1021,69 @@ export default function App() {
                     vsrEnabled ? "theme-accent-box" : "theme-inset"
                   }`}
                 >
-                  <label className="flex items-start justify-between gap-3 cursor-pointer">
-                    <div className="flex items-start gap-2.5">
-                      <input
-                        type="checkbox"
-                        checked={vsrEnabled}
-                        disabled={isBusy}
-                        onChange={(e) => setVsrEnabled(e.target.checked)}
-                        className="mt-0.5 w-4 h-4 rounded cursor-pointer"
-                      />
-                      <div>
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="text-xs font-semibold theme-text-primary">
-                            RTX VSR Artifact Cleanup
-                          </span>
-                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border theme-accent-pill">
-                            {upscale1440p ? "Upscaled 2560×1440" : "1× Native Passthrough"}
-                          </span>
-                        </div>
-                        <p className="text-[11px] theme-text-secondary mt-0.5">
-                          Tensor-Core MPEG macroblock &amp; ringing removal via{" "}
-                          <code className="font-mono theme-text-primary">--vpp-resize algo=ngx-vsr</code>
-                        </p>
+                  <div className="flex items-start gap-2.5">
+                    <input
+                      type="checkbox"
+                      checked={vsrEnabled}
+                      disabled={isBusy}
+                      onChange={(e) => setVsrEnabled(e.target.checked)}
+                      className="mt-0.5 w-4 h-4 rounded cursor-pointer"
+                    />
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span
+                          onClick={() => !isBusy && setVsrEnabled((v) => !v)}
+                          className="text-xs font-semibold theme-text-primary cursor-pointer"
+                        >
+                          RTX VSR Artifact Cleanup
+                        </span>
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border theme-accent-pill">
+                          {upscale1440p ? "Upscaled 2560×1440" : "1× Native Passthrough"}
+                        </span>
+                        <InfoTip text="Use this if your video has blocky compression squares, fuzzy outlines, or web-streaming artifacts. Works even at 1× original resolution without forcing an upscale." />
                       </div>
+                      <p className="text-[11px] theme-text-secondary mt-0.5">
+                        NVIDIA Tensor-Core blockiness &amp; ringing cleanup (<code className="font-mono">--vpp-resize algo=ngx-vsr</code>).
+                      </p>
                     </div>
-                  </label>
+                  </div>
 
                   {vsrEnabled && (
                     <div className="mt-2.5 pt-2.5 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-3 pl-6">
-                      <div className="inline-flex rounded-lg theme-inset p-0.5 border">
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => setVsrMode("quality4")}
-                          className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <div className="inline-flex rounded-lg theme-inset p-0.5 border">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => setVsrMode("quality4")}
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                              vsrMode === "quality4"
+                                ? "border theme-accent-pill"
+                                : "theme-text-secondary hover:opacity-90"
+                            }`}
+                          >
+                            Quality 4 (vsr-quality=4)
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => setVsrMode("streaming_ultra")}
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                              vsrMode === "streaming_ultra"
+                                ? "border theme-accent-pill"
+                                : "theme-text-secondary hover:opacity-90"
+                            }`}
+                          >
+                            VFX 1.3 Streaming Ultra (Mode 23)
+                          </button>
+                        </div>
+                        <InfoTip
+                          text={
                             vsrMode === "quality4"
-                              ? "border theme-accent-pill"
-                              : "theme-text-secondary hover:opacity-90"
-                          }`}
-                        >
-                          Quality 4 (vsr-quality=4)
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => setVsrMode("streaming_ultra")}
-                          className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
-                            vsrMode === "streaming_ultra"
-                              ? "border theme-accent-pill"
-                              : "theme-text-secondary hover:opacity-90"
-                          }`}
-                        >
-                          VFX 1.3 Streaming Ultra (Mode 23)
-                        </button>
+                              ? "Quality 4: Use this as your everyday choice for 720p/1080p videos and YouTube downloads. Cleans artifacts naturally without making faces look artificial."
+                              : "VFX 1.3 Streaming Ultra (Mode 23): Use this on heavily destroyed, super-blocky 480p/520p streams. If skin looks too smooth/plastic, dial vsr-strength down to 0.65–0.80."
+                          }
+                        />
                       </div>
 
                       {vsrMode === "streaming_ultra" && (
@@ -973,6 +1115,7 @@ export default function App() {
                   icon={<Layers className="w-3.5 h-3.5 theme-accent-icon" />}
                   title="Upscale to 2560×1440 (QHD)"
                   badge="--output-res 2560x1440"
+                  tooltip="Use this when starting from low-resolution 480p, 520p, 720p, or soft 1080p clips that you want crisp on a modern QHD/4K monitor. Preserves aspect ratio without stretching."
                   description="Scales within 2560×1440 bounding box while strictly preserving source aspect ratio."
                 />
 
@@ -984,6 +1127,7 @@ export default function App() {
                   icon={<Scissors className="w-3.5 h-3.5 theme-accent-icon" />}
                   title="Remove Buffering / Duplicate Frames"
                   badge="--vpp-mpdecimate"
+                  tooltip="Use this ONLY if your clip came from a lagging stream or screen recording with frozen 'buffering' pauses or repeated frames. Leave OFF on normal smooth movies."
                   description="Drops frozen duplicate stream-buffering holds strictly prior to frame interpolation."
                 />
 
@@ -993,7 +1137,7 @@ export default function App() {
                     frameDoublingEnabled ? "theme-accent-box" : "theme-inset"
                   }`}
                 >
-                  <label className="flex items-start gap-2.5 cursor-pointer">
+                  <div className="flex items-start gap-2.5">
                     <input
                       type="checkbox"
                       checked={frameDoublingEnabled}
@@ -1004,20 +1148,24 @@ export default function App() {
                     <div className="flex-1">
                       <div className="flex items-center gap-2 flex-wrap">
                         <Zap className="w-3.5 h-3.5 theme-accent-icon" />
-                        <span className="text-xs font-semibold theme-text-primary">
-                          2× Hardware Optical-Flow Frame Rate (24 &rarr; 48 fps)
+                        <span
+                          onClick={() => !isBusy && setFrameDoublingEnabled((v) => !v)}
+                          className="text-xs font-semibold theme-text-primary cursor-pointer"
+                        >
+                          2× Motion Smoothing (24 &rarr; 48 / 30 &rarr; 60 fps)
                         </span>
                         <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border theme-accent-pill">
                           {frameGenBackend === "ofa_fruc"
                             ? "--vpp-fruc double"
                             : "--vpp-nvvfx-framegen"}
                         </span>
+                        <InfoTip text="Unlike basic 'frame doubling' (which just copies every frame twice and still looks choppy), both engines below track pixel motion to synthesize brand-new in-between frames for fluid 48/60 fps motion." />
                       </div>
                       <p className="text-[11px] theme-text-secondary mt-0.5">
-                        Doubles frame cadence inside VRAM using dedicated RTX Optical Flow ASIC or Ada VFX AI.
+                        Synthesizes true intermediate motion frames inside GPU VRAM.
                       </p>
                     </div>
-                  </label>
+                  </div>
 
                   {frameDoublingEnabled && (
                     <div className="mt-2.5 pt-2.5 border-t border-[var(--border-subtle)] pl-6 flex items-center gap-2 flex-wrap">
@@ -1033,7 +1181,7 @@ export default function App() {
                               : "theme-text-secondary hover:opacity-90"
                           }`}
                         >
-                          OFA ASIC (--vpp-fruc double)
+                          OFA Hardware ASIC (Fastest)
                         </button>
                         <button
                           type="button"
@@ -1045,46 +1193,69 @@ export default function App() {
                               : "theme-text-secondary hover:opacity-90"
                           }`}
                         >
-                          VFX FrameGen (--vpp-nvvfx-framegen)
+                          NVIDIA VFX AI FrameGen
                         </button>
                       </div>
+                      <InfoTip
+                        text={
+                          frameGenBackend === "ofa_fruc"
+                            ? "OFA ASIC (--vpp-fruc double): Best default! Uses dedicated RTX Optical Flow silicon—super fast (150–300+ fps) and very reliable on panning shots."
+                            : "VFX AI FrameGen (--vpp-nvvfx-framegen): Uses RTX 40-series neural Frame Generation + automatic scene-cut detection. Slower, but reduces warping across sudden camera cuts."
+                        }
+                      />
                     </div>
                   )}
                 </div>
 
-                {/* Enhancement 5: Texturize, Deblock & Edge Detail */}
+                {/* Enhancement 5: Denoise / Degrain (Independent) */}
+                <ToggleRow
+                  checked={degrainEnabled}
+                  disabled={isBusy}
+                  onChange={setDegrainEnabled}
+                  icon={<Sliders className="w-3.5 h-3.5 theme-accent-icon" />}
+                  title="Temporal Denoise / Degrain"
+                  badge="--vpp-degrain"
+                  tooltip="Use this ONLY if the source video has ugly low-light camera static, VHS snow, or heavy crawling noise. Leave OFF on clean clips so fine skin/hair detail isn't softened."
+                  description="Motion-compensated CUDA temporal noise reduction across adjacent frames."
+                />
+
+                {/* Enhancement 6: Edge & Detail Sharpening (Independent) */}
                 <div
                   className={`rounded-xl border p-3 transition-colors ${
-                    texturizeEnabled ? "theme-accent-box" : "theme-inset"
+                    sharpenEnabled ? "theme-accent-box" : "theme-inset"
                   }`}
                 >
-                  <label className="flex items-start gap-2.5 cursor-pointer">
+                  <div className="flex items-start gap-2.5">
                     <input
                       type="checkbox"
-                      checked={texturizeEnabled}
+                      checked={sharpenEnabled}
                       disabled={isBusy}
-                      onChange={(e) => setTexturizeEnabled(e.target.checked)}
+                      onChange={(e) => setSharpenEnabled(e.target.checked)}
                       className="mt-0.5 w-4 h-4 rounded cursor-pointer"
                     />
                     <div className="flex-1">
                       <div className="flex items-center gap-2 flex-wrap">
                         <Wand2 className="w-3.5 h-3.5 theme-accent-icon" />
-                        <span className="text-xs font-semibold theme-text-primary">
-                          Texturize, Deblock &amp; Edge Detail
+                        <span
+                          onClick={() => !isBusy && setSharpenEnabled((v) => !v)}
+                          className="text-xs font-semibold theme-text-primary cursor-pointer"
+                        >
+                          Edge &amp; Micro-Detail Sharpening
                         </span>
                         <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border theme-accent-pill">
-                          --vpp-degrain + {sharpenFilter === "cas" ? "--vpp-cas" : "--vpp-detailsharpen"}
+                          {sharpenFilter === "cas" ? "--vpp-cas" : "--vpp-detailsharpen"}
                         </span>
+                        <InfoTip text="Use this when upscaling or cleaning soft footage to bring back crispness without ugly white halo rings." />
                       </div>
                       <p className="text-[11px] theme-text-secondary mt-0.5">
-                        Motion-compensated CUDA temporal degrain paired with adaptive edge/texture sharpening.
+                        Restores crisp edges or fine micro-textures after VSR cleanup/upscaling.
                       </p>
                     </div>
-                  </label>
+                  </div>
 
-                  {texturizeEnabled && (
+                  {sharpenEnabled && (
                     <div className="mt-2.5 pt-2.5 border-t border-[var(--border-subtle)] pl-6 flex items-center gap-2 flex-wrap">
-                      <span className="text-[11px] theme-text-secondary">Sharpen Stage:</span>
+                      <span className="text-[11px] theme-text-secondary">Mode:</span>
                       <div className="inline-flex rounded-lg theme-inset p-0.5 border">
                         <button
                           type="button"
@@ -1108,8 +1279,91 @@ export default function App() {
                               : "theme-text-secondary hover:opacity-90"
                           }`}
                         >
-                          Detail Sharpen (--vpp-detailsharpen)
+                          Fine Texture (--vpp-detailsharpen)
                         </button>
+                      </div>
+                      <InfoTip
+                        text={
+                          sharpenFilter === "cas"
+                            ? "CAS (--vpp-cas): Best general sharpener—sharpens blurry areas while leaving already-sharp edges untouched."
+                            : "Detail Sharpen (--vpp-detailsharpen): Boosts fine surface textures (skin pores, fabric, foliage) without thickening outlines."
+                        }
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {/* Enhancement 7: Organic Film Grain & Anti-Banding (--vpp-deband dither + AQ) */}
+                <div
+                  className={`rounded-xl border p-3 transition-colors ${
+                    organicGrainEnabled ? "theme-accent-box" : "theme-inset"
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5">
+                    <input
+                      type="checkbox"
+                      checked={organicGrainEnabled}
+                      disabled={isBusy}
+                      onChange={(e) => setOrganicGrainEnabled(e.target.checked)}
+                      className="mt-0.5 w-4 h-4 rounded cursor-pointer"
+                    />
+                    <div className="flex-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <Sparkles className="w-3.5 h-3.5 theme-accent-icon" />
+                        <span
+                          onClick={() => !isBusy && setOrganicGrainEnabled((v) => !v)}
+                          className="text-xs font-semibold theme-text-primary cursor-pointer"
+                        >
+                          Add Organic Grain &amp; Anti-Banding (Anti-Waxy AV1)
+                        </span>
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border theme-accent-pill">
+                          dither={grainDitherStrength},rand_each_frame + --aq
+                        </span>
+                        <InfoTip text="AV1 and AI upscalers often strip fine grain, making skin look 'plush/waxy' and dark rooms show color rings. This adds subtle animated per-frame grain in 16-bit VRAM + enables Spatial AQ so the output looks natural." />
+                      </div>
+                      <p className="text-[11px] theme-text-secondary mt-0.5">
+                        Injects animated per-frame CUDA dither (<code className="font-mono">--vpp-deband</code>) + Spatial AQ to cure plastic AV1 smoothing.
+                      </p>
+                    </div>
+                  </div>
+
+                  {organicGrainEnabled && (
+                    <div className="mt-2.5 pt-2.5 border-t border-[var(--border-subtle)] pl-6 flex flex-col gap-2">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {GRAIN_PRESETS.map((p) => (
+                            <button
+                              key={p.value}
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => setGrainDitherStrength(p.value)}
+                              title={p.hint}
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer ${
+                                grainDitherStrength === p.value
+                                  ? "theme-accent-pill font-semibold"
+                                  : "theme-control"
+                              }`}
+                            >
+                              {p.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] font-mono theme-text-secondary">
+                            dither: {grainDitherStrength}/31
+                          </span>
+                          <input
+                            type="range"
+                            min={1}
+                            max={31}
+                            step={1}
+                            disabled={isBusy}
+                            value={grainDitherStrength}
+                            onChange={(e) => setGrainDitherStrength(Number(e.target.value))}
+                            className="w-24 cursor-pointer"
+                          />
+                        </div>
                       </div>
                     </div>
                   )}
@@ -1118,7 +1372,7 @@ export default function App() {
             </section>
           </div>
 
-          {/* Right Column (5 cols): Rate Control, Size Estimator & Live Telemetry */}
+          {/* Right Column (5 cols): Rate Control, KPI Summary Card & Live Telemetry */}
           <div className="lg:col-span-5 flex flex-col gap-4">
             {/* 3. Rate Control & Size Prediction Engine */}
             <section className="rounded-2xl border theme-panel p-4 flex flex-col gap-3.5 shadow-xs">
@@ -1128,6 +1382,7 @@ export default function App() {
                   <h2 className="text-xs font-semibold uppercase tracking-wider theme-text-secondary">
                     Rate Control &amp; Size Engine
                   </h2>
+                  <InfoTip text="Choose Mode B (--qvbr) when you want consistent visual quality across the whole video and want to preview estimated MB first. Choose Mode A when you must hit an exact MB file-size limit." />
                 </div>
               </div>
 
@@ -1163,9 +1418,12 @@ export default function App() {
                 <div className="flex flex-col gap-3 theme-inset rounded-xl p-3.5 border">
                   <div className="flex items-center justify-between">
                     <div>
-                      <span className="text-xs font-semibold theme-text-primary">
-                        Constant Quality Target (--qvbr)
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-semibold theme-text-primary">
+                          Constant Quality Target (--qvbr)
+                        </span>
+                        <InfoTip text="Lower number = higher visual detail & larger file. Use 24–30 for pristine archival masters, 36–42 for everyday crispness, or 46–50 for ultra-compact space saving." />
+                      </div>
                       <p className="text-[11px] theme-text-secondary">
                         Lower = higher bitrate/detail · Default 48 for compact 10-bit AV1
                       </p>
@@ -1194,9 +1452,9 @@ export default function App() {
                   />
 
                   <div className="flex justify-between text-[10px] font-mono theme-text-muted">
-                    <span>18 (Archival)</span>
-                    <span>32 (Balanced)</span>
-                    <span>48 (Default Compact)</span>
+                    <span>24 (Archival Crisp)</span>
+                    <span>38 (Balanced)</span>
+                    <span>48 (Compact Default)</span>
                   </div>
 
                   {/* Instant 5-Second Hardware Sample Estimator */}
@@ -1240,15 +1498,12 @@ export default function App() {
                         {metadata && metadata.fileSizeMb > 0 && (
                           <div className="flex items-center justify-between pt-1.5 border-t border-[var(--accent-border)] text-[11px]">
                             <span className="theme-text-secondary">
-                              vs. Original ({metadata.fileSizeMb.toFixed(2)} MB):{" "}
-                              <strong className="theme-accent-text">
-                                {(
-                                  ((estimateResult.projectedTotalMb - metadata.fileSizeMb) /
-                                    metadata.fileSizeMb) *
-                                  100
-                                ).toFixed(1)}
-                                %
-                              </strong>
+                              {
+                                Math.round(
+                                  (estimateResult.projectedTotalMb / metadata.fileSizeMb) * 100,
+                                )
+                              }
+                              % of original ({metadata.fileSizeMb.toFixed(2)} MB)
                             </span>
                             <button
                               type="button"
@@ -1273,9 +1528,12 @@ export default function App() {
                 <div className="flex flex-col gap-3 theme-inset rounded-xl p-3.5 border">
                   <div className="flex items-center justify-between gap-3">
                     <div>
-                      <span className="text-xs font-semibold theme-text-primary">
-                        Exact Target File Size (MB)
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-semibold theme-text-primary">
+                          Exact Target File Size (MB)
+                        </span>
+                        <InfoTip text="Automatically subtracts lossless audio size and runs two full GPU passes (2pass-full) so your final video lands right on your target MB." />
+                      </div>
                       <p className="text-[11px] theme-text-secondary">
                         Drives <code className="font-mono theme-text-primary">--vbr</code> with{" "}
                         <code className="font-mono theme-text-primary">--multipass 2pass-full</code>
@@ -1363,7 +1621,101 @@ export default function App() {
               )}
             </section>
 
-            {/* 4. Live GPU Telemetry & Start / Cancel Controls */}
+            {/* 4. Post-Render Completion KPI Summary Card (Shown on Render Finish) */}
+            {completedKpi && (
+              <section className="rounded-2xl border theme-accent-box p-4 flex flex-col gap-3 shadow-sm">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Award className="w-4 h-4 theme-accent-icon" />
+                    <h2 className="text-xs font-bold uppercase tracking-wider theme-accent-text">
+                      Render Complete · KPI Summary
+                    </h2>
+                  </div>
+                  {completedKpi.outputPath && (
+                    <button
+                      type="button"
+                      onClick={() => void handleRevealInExplorer(completedKpi.outputPath)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold border theme-accent-pill hover:opacity-90 cursor-pointer"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      Show in Folder
+                    </button>
+                  )}
+                </div>
+
+                {/* 3 Headline KPI Tiles */}
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="rounded-xl theme-panel border p-2.5">
+                    <span className="text-[10px] uppercase tracking-wider theme-text-muted block">
+                      Size Outcome
+                    </span>
+                    <span className="text-xs font-mono font-bold theme-text-primary block mt-0.5">
+                      {completedKpi.sourceSizeMb !== null
+                        ? `${completedKpi.sourceSizeMb.toFixed(2)} → `
+                        : ""}
+                      {completedKpi.outputSizeMb !== null
+                        ? `${completedKpi.outputSizeMb.toFixed(2)} MB`
+                        : "Done"}
+                    </span>
+                    {completedKpi.compressionRatioPct !== null && (
+                      <span className="text-[11px] font-mono font-semibold theme-accent-text block mt-0.5">
+                        {completedKpi.compressionRatioPct <= 100
+                          ? `Compressed to ${completedKpi.compressionRatioPct.toFixed(0)}%`
+                          : `${completedKpi.compressionRatioPct.toFixed(0)}% (Upscaled Bitrate)`}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="rounded-xl theme-panel border p-2.5">
+                    <span className="text-[10px] uppercase tracking-wider theme-text-muted block">
+                      Render Time
+                    </span>
+                    <span className="text-xs font-mono font-bold theme-text-primary block mt-0.5">
+                      {completedKpi.elapsedSecs !== null
+                        ? `${completedKpi.elapsedSecs.toFixed(1)}s`
+                        : "—"}
+                    </span>
+                    <span className="text-[11px] font-mono theme-accent-text font-semibold block mt-0.5">
+                      {completedKpi.realtimeSpeedX !== null
+                        ? `${completedKpi.realtimeSpeedX.toFixed(1)}× Real-Time`
+                        : "Zero-Copy GPU"}
+                    </span>
+                  </div>
+
+                  <div className="rounded-xl theme-panel border p-2.5">
+                    <span className="text-[10px] uppercase tracking-wider theme-text-muted block">
+                      Avg Throughput
+                    </span>
+                    <span className="text-xs font-mono font-bold theme-text-primary block mt-0.5">
+                      {completedKpi.avgFps !== null
+                        ? `${completedKpi.avgFps.toFixed(1)} fps`
+                        : "— fps"}
+                    </span>
+                    <span className="text-[11px] font-mono theme-text-secondary block mt-0.5">
+                      {completedKpi.encodedFrames !== null
+                        ? `${completedKpi.encodedFrames.toLocaleString()} frames`
+                        : "NVENC AV1"}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Applied Pipeline Uplift Badges */}
+                {completedKpi.appliedUpgrades.length > 0 && (
+                  <div className="flex items-center gap-1.5 flex-wrap pt-1">
+                    {completedKpi.appliedUpgrades.map((badge) => (
+                      <span
+                        key={badge}
+                        className="text-[10px] font-mono px-2 py-0.5 rounded-md border theme-panel theme-text-primary"
+                      >
+                        ✓ {badge}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* 5. Live GPU Telemetry & Start / Cancel Controls */}
             <section className="rounded-2xl border theme-panel p-4 flex flex-col gap-3.5 flex-1 justify-between shadow-xs">
               <div className="flex flex-col gap-3">
                 <div className="flex items-center justify-between">
@@ -1556,6 +1908,24 @@ export default function App() {
   );
 }
 
+/** Instant plain-English hover popover tooltip */
+function InfoTip({ text }: { text: string }) {
+  return (
+    <span className="relative inline-flex items-center group">
+      <HelpCircle
+        tabIndex={0}
+        className="w-3.5 h-3.5 theme-text-muted group-hover:opacity-100 opacity-75 cursor-help focus:outline-none"
+      />
+      <span
+        style={{ backgroundColor: "var(--bg-app)", borderColor: "var(--border-strong)" }}
+        className="pointer-events-none invisible opacity-0 group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100 transition-opacity duration-150 absolute bottom-full left-1/2 -translate-x-1/2 mb-2 w-64 rounded-xl border shadow-2xl px-3 py-2 text-[11px] font-normal normal-case leading-relaxed theme-text-primary z-50"
+      >
+        {text}
+      </span>
+    </span>
+  );
+}
+
 function StatusPill({ label, ok }: { label: string; ok: boolean }) {
   return (
     <span
@@ -1611,6 +1981,7 @@ function ToggleRow({
   icon,
   title,
   badge,
+  tooltip,
   description,
 }: {
   checked: boolean;
@@ -1619,11 +1990,12 @@ function ToggleRow({
   icon: React.ReactNode;
   title: string;
   badge: string;
+  tooltip: string;
   description: string;
 }) {
   return (
-    <label
-      className={`rounded-xl border p-3 flex items-start gap-2.5 transition-colors cursor-pointer ${
+    <div
+      className={`rounded-xl border p-3 flex items-start gap-2.5 transition-colors ${
         checked ? "theme-accent-box" : "theme-inset hover:opacity-95"
       }`}
     >
@@ -1637,13 +2009,19 @@ function ToggleRow({
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-2 flex-wrap">
           {icon}
-          <span className="text-xs font-semibold theme-text-primary">{title}</span>
+          <span
+            onClick={() => !disabled && onChange(!checked)}
+            className="text-xs font-semibold theme-text-primary cursor-pointer"
+          >
+            {title}
+          </span>
           <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border theme-accent-pill">
             {badge}
           </span>
+          <InfoTip text={tooltip} />
         </div>
         <p className="text-[11px] theme-text-secondary mt-0.5">{description}</p>
       </div>
-    </label>
+    </div>
   );
 }

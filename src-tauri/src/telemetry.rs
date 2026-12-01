@@ -257,6 +257,23 @@ fn progress_regex() -> &'static Regex {
     })
 }
 
+fn summary_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^encoded\s+(?P<frames>\d+)\s+frames,\s*(?P<fps>\d+(?:\.\d+)?)\s*fps")
+            .expect("valid NVEncC summary regex")
+    })
+}
+
+/// Parses NVEncC64's concluding summary line (`encoded 60 frames, 184.50 fps, ...`)
+/// into `(encoded_frames, avg_fps)`.
+pub fn parse_nvencc_summary_line(line: &str) -> Option<(u64, f64)> {
+    let caps = summary_regex().captures(line.trim())?;
+    let frames: u64 = caps.name("frames")?.as_str().parse().ok()?;
+    let fps: f64 = caps.name("fps")?.as_str().parse().ok()?;
+    Some((frames, fps))
+}
+
 /// Parses a single NVEncC64 stderr status line into `EncodeProgressEvent` if it contains
 /// live frame/FPS telemetry.
 pub fn parse_nvencc_progress_line(

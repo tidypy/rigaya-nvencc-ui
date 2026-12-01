@@ -22,6 +22,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::check_sidecars,
             commands::preview_cli,
+            commands::reveal_in_explorer,
             commands::probe_video,
             commands::estimate_size,
             commands::run_encode,
