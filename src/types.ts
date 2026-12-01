@@ -1,0 +1,96 @@
+export type RateControlMode = "target_size" | "qvbr";
+export type VsrMode = "quality4" | "streaming_ultra";
+export type FrameGenBackend = "ofa_fruc" | "nvvfx_framegen";
+export type SharpenFilter = "cas" | "detail_sharpen";
+export type JobKind = "encode" | "estimate";
+
+export interface VideoMetadata {
+  filePath: string;
+  fileName: string;
+  width: number;
+  height: number;
+  fps: number;
+  fpsDisplay: string;
+  durationSecs: number;
+  videoCodec: string;
+  pixelFormat: string | null;
+  colorSpace: string | null;
+  audioCodec: string | null;
+  audioBitrateKbps: number;
+  hasAudio: boolean;
+  fileSizeBytes: number;
+  fileSizeMb: number;
+}
+
+export interface EncodeConfig {
+  inputPath: string;
+  outputPath: string;
+  sourceWidth: number | null;
+  sourceHeight: number | null;
+  sourceDurationSecs: number | null;
+  sourceFps: number | null;
+  sourceAudioKbps: number | null;
+  hasAudio: boolean;
+  rateMode: RateControlMode;
+  targetSizeMb: number;
+  qvbrQuality: number;
+  vsrEnabled: boolean;
+  vsrMode: VsrMode;
+  vsrStrength: number;
+  upscale1440p: boolean;
+  mpdecimateEnabled: boolean;
+  frameDoublingEnabled: boolean;
+  frameGenBackend: FrameGenBackend;
+  texturizeEnabled: boolean;
+  sharpenFilter: SharpenFilter;
+}
+
+export interface CliPreviewResponse {
+  args: string[];
+  commandLine: string;
+  computedVideoKbps: number | null;
+  validationError: string | null;
+}
+
+export interface SizeEstimateResult {
+  projectedTotalMb: number;
+  projectedVideoMb: number;
+  projectedAudioMb: number;
+  sampleSizeBytes: number;
+  sampleDurationSecs: number;
+  seekMidpointSecs: number;
+  sampleFrames: number;
+  estimatedVideoKbps: number;
+}
+
+export interface EncodeProgressEvent {
+  jobKind: JobKind;
+  percent: number;
+  framesDone: number;
+  totalFrames: number | null;
+  fps: number;
+  bitrateKbps: number | null;
+  eta: string | null;
+  rawLine: string;
+}
+
+export interface EncodeLogEvent {
+  jobKind: JobKind;
+  line: string;
+}
+
+export interface EncodeFinishedEvent {
+  jobKind: JobKind;
+  status: "completed" | "cancelled" | "error" | string;
+  outputPath: string | null;
+  outputSizeMb: number | null;
+  message: string;
+}
+
+export interface SidecarStatus {
+  nvenccReady: boolean;
+  ffprobeReady: boolean;
+  ngxDllPresent: boolean;
+  frucDllPresent: boolean;
+  searchDirectory: string;
+}

@@ -1,0 +1,247 @@
+@import "tailwindcss";
+
+@layer base {
+  /* 1. RTX Midnight (Default Dark) */
+  :root,
+  [data-theme="rtx-dark"] {
+    color-scheme: dark;
+    --bg-app: #09090b;
+    --bg-header: rgba(24, 24, 27, 0.72);
+    --bg-panel: rgba(24, 24, 27, 0.55);
+    --bg-inset: rgba(9, 9, 11, 0.72);
+    --bg-control: #18181b;
+    --bg-control-hover: #27272a;
+    --border-subtle: rgba(39, 39, 42, 0.9);
+    --border-strong: #3f3f46;
+    --text-primary: #f4f4f5;
+    --text-secondary: #a1a1aa;
+    --text-muted: #71717a;
+    --accent: #10b981;
+    --accent-hover: #34d399;
+    --accent-fg: #052e16;
+    --accent-text: #6ee7b7;
+    --accent-soft: rgba(16, 185, 129, 0.1);
+    --accent-soft-strong: rgba(16, 185, 129, 0.2);
+    --accent-border: rgba(16, 185, 129, 0.42);
+    --progress-from: #059669;
+    --progress-via: #10b981;
+    --progress-to: #5eead4;
+    --terminal-bg: #09090b;
+    --terminal-text: #6ee7b7;
+    --scrollbar-track: #09090b;
+    --scrollbar-thumb: #27272a;
+  }
+
+  /* 2. Daylight Studio (Crisp Light) */
+  [data-theme="daylight-light"] {
+    color-scheme: light;
+    --bg-app: #f1f5f9;
+    --bg-header: rgba(255, 255, 255, 0.88);
+    --bg-panel: #ffffff;
+    --bg-inset: #f8fafc;
+    --bg-control: #f1f5f9;
+    --bg-control-hover: #e2e8f0;
+    --border-subtle: #e2e8f0;
+    --border-strong: #cbd5e1;
+    --text-primary: #0f172a;
+    --text-secondary: #475569;
+    --text-muted: #64748b;
+    --accent: #059669;
+    --accent-hover: #047857;
+    --accent-fg: #ffffff;
+    --accent-text: #047857;
+    --accent-soft: rgba(5, 150, 105, 0.08);
+    --accent-soft-strong: rgba(5, 150, 105, 0.15);
+    --accent-border: rgba(5, 150, 105, 0.38);
+    --progress-from: #059669;
+    --progress-via: #10b981;
+    --progress-to: #0d9488;
+    --terminal-bg: #0f172a;
+    --terminal-text: #6ee7b7;
+    --scrollbar-track: #f1f5f9;
+    --scrollbar-thumb: #cbd5e1;
+  }
+
+  /* 3. Ada Cyan (Deep Navy Dark) */
+  [data-theme="ada-cyber"] {
+    color-scheme: dark;
+    --bg-app: #060b16;
+    --bg-header: rgba(13, 21, 38, 0.78);
+    --bg-panel: rgba(15, 23, 42, 0.65);
+    --bg-inset: rgba(6, 11, 22, 0.78);
+    --bg-control: #0f172a;
+    --bg-control-hover: #1e293b;
+    --border-subtle: rgba(30, 41, 59, 0.92);
+    --border-strong: #334155;
+    --text-primary: #f1f5f9;
+    --text-secondary: #94a3b8;
+    --text-muted: #64748b;
+    --accent: #06b6d4;
+    --accent-hover: #22d3ee;
+    --accent-fg: #082f49;
+    --accent-text: #67e8f9;
+    --accent-soft: rgba(6, 182, 212, 0.1);
+    --accent-soft-strong: rgba(6, 182, 212, 0.22);
+    --accent-border: rgba(6, 182, 212, 0.45);
+    --progress-from: #0284c7;
+    --progress-via: #06b6d4;
+    --progress-to: #67e8f9;
+    --terminal-bg: #040812;
+    --terminal-text: #67e8f9;
+    --scrollbar-track: #060b16;
+    --scrollbar-thumb: #1e293b;
+  }
+
+  /* 4. Warm Paper (Editorial Light) */
+  [data-theme="paper-light"] {
+    color-scheme: light;
+    --bg-app: #f5f2eb;
+    --bg-header: rgba(252, 250, 245, 0.9);
+    --bg-panel: #fcfaf5;
+    --bg-inset: #f3efe6;
+    --bg-control: #ebe5d8;
+    --bg-control-hover: #dfd7c5;
+    --border-subtle: #e2dacb;
+    --border-strong: #cbbfa9;
+    --text-primary: #1c1917;
+    --text-secondary: #57534e;
+    --text-muted: #78716c;
+    --accent: #0f766e;
+    --accent-hover: #115e59;
+    --accent-fg: #ffffff;
+    --accent-text: #0f766e;
+    --accent-soft: rgba(15, 118, 110, 0.08);
+    --accent-soft-strong: rgba(15, 118, 110, 0.16);
+    --accent-border: rgba(15, 118, 110, 0.38);
+    --progress-from: #0f766e;
+    --progress-via: #14b8a6;
+    --progress-to: #0d9488;
+    --terminal-bg: #1c1917;
+    --terminal-text: #5eead4;
+    --scrollbar-track: #f5f2eb;
+    --scrollbar-thumb: #cbbfa9;
+  }
+
+  /* 5. Broadcast Amber (Mastering Console Dark) */
+  [data-theme="amber-console"] {
+    color-scheme: dark;
+    --bg-app: #0c0a09;
+    --bg-header: rgba(28, 25, 23, 0.78);
+    --bg-panel: rgba(28, 25, 23, 0.6);
+    --bg-inset: rgba(12, 10, 9, 0.78);
+    --bg-control: #1c1917;
+    --bg-control-hover: #292524;
+    --border-subtle: rgba(41, 37, 36, 0.95);
+    --border-strong: #44403c;
+    --text-primary: #fafaf9;
+    --text-secondary: #a8a29e;
+    --text-muted: #78716c;
+    --accent: #f59e0b;
+    --accent-hover: #fbbf24;
+    --accent-fg: #271300;
+    --accent-text: #fcd34d;
+    --accent-soft: rgba(245, 158, 11, 0.1);
+    --accent-soft-strong: rgba(245, 158, 11, 0.22);
+    --accent-border: rgba(245, 158, 11, 0.45);
+    --progress-from: #d97706;
+    --progress-via: #f59e0b;
+    --progress-to: #fde68a;
+    --terminal-bg: #090807;
+    --terminal-text: #fcd34d;
+    --scrollbar-track: #0c0a09;
+    --scrollbar-thumb: #292524;
+  }
+
+  body {
+    font-family: "Inter", "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, sans-serif;
+    background-color: var(--bg-app);
+    color: var(--text-primary);
+    transition: background-color 150ms ease, color 150ms ease;
+  }
+
+  input[type="checkbox"],
+  input[type="range"] {
+    accent-color: var(--accent);
+  }
+
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 4px;
+  }
+}
+
+/* Semantic theme utility classes */
+.theme-app {
+  background-color: var(--bg-app);
+  color: var(--text-primary);
+}
+.theme-header {
+  background-color: var(--bg-header);
+  border-color: var(--border-subtle);
+}
+.theme-panel {
+  background-color: var(--bg-panel);
+  border-color: var(--border-subtle);
+}
+.theme-inset {
+  background-color: var(--bg-inset);
+  border-color: var(--border-subtle);
+}
+.theme-control {
+  background-color: var(--bg-control);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+.theme-control:hover:not(:disabled) {
+  background-color: var(--bg-control-hover);
+}
+.theme-text-primary {
+  color: var(--text-primary);
+}
+.theme-text-secondary {
+  color: var(--text-secondary);
+}
+.theme-text-muted {
+  color: var(--text-muted);
+}
+.theme-accent-text {
+  color: var(--accent-text);
+}
+.theme-accent-icon {
+  color: var(--accent);
+}
+.theme-accent-box {
+  background-color: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+.theme-accent-pill {
+  background-color: var(--accent-soft-strong);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+.theme-cta {
+  background-color: var(--accent);
+  color: var(--accent-fg);
+}
+.theme-cta:hover:not(:disabled) {
+  background-color: var(--accent-hover);
+}
+.theme-cta:disabled {
+  background-color: var(--bg-control);
+  color: var(--text-muted);
+}
+.theme-progress-bar {
+  background-image: linear-gradient(to right, var(--progress-from), var(--progress-via), var(--progress-to));
+}
+.theme-terminal {
+  background-color: var(--terminal-bg);
+  color: var(--terminal-text);
+  border-color: var(--border-subtle);
+}

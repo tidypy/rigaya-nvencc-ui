@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Frontend build output
+dist/
+dist-ssr/
+*.local
+
+# Rust / Tauri build artifacts
+src-tauri/target/
+src-tauri/gen/
+src-tauri/WixTools/
+
+# Third-party sidecar binaries & proprietary SDK DLLs (never commit to git)
+src-tauri/binaries/*
+!src-tauri/binaries/CHECKLIST.md
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.log
+.vscode/*
+!.vscode/extensions.json

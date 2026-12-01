@@ -1,0 +1,534 @@
+use crate::models::{
+    CliPreviewResponse, EncodeConfig, FrameGenBackend, RateControlMode, SharpenFilter, VsrMode,
+};
+
+/// 1 MiB = 1,048,576 bytes = 8,388,608 bits = 8,388.608 decimal kilobits (1 kbps = 1,000 bits/s).
+pub const KILOBITS_PER_MIB: f64 = 8_388.608;
+pub const BYTES_PER_MIB: f64 = 1_048_576.0;
+pub const DEFAULT_SAMPLE_FRAMES: u32 = 120;
+pub const MIN_VIDEO_BITRATE_KBPS: f64 = 100.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SampleSpec {
+    pub seek_secs: f64,
+    pub frames: u32,
+}
+
+/// Computes exact target video bitrate (in kbps) for Mode A (2-pass full VBR)
+/// given a desired total output size in MiB, clip duration in seconds, and audio bitrate in kbps.
+pub fn compute_target_video_bitrate_kbps(
+    target_size_mb: f64,
+    duration_secs: f64,
+    audio_bitrate_kbps: f64,
+) -> Result<u32, String> {
+    if !target_size_mb.is_finite() || target_size_mb <= 0.0 {
+        return Err("Target file size must be greater than 0 MB.".to_string());
+    }
+    if !duration_secs.is_finite() || duration_secs <= 0.0 {
+        return Err("Source clip duration must be greater than 0 seconds to compute target bitrate.".to_string());
+    }
+
+    let safe_audio_kbps = if audio_bitrate_kbps.is_finite() && audio_bitrate_kbps > 0.0 {
+        audio_bitrate_kbps
+    } else {
+        0.0
+    };
+
+    let total_bitrate_kbps = (target_size_mb * KILOBITS_PER_MIB) / duration_secs;
+    let video_bitrate_kbps = total_bitrate_kbps - safe_audio_kbps;
+
+    if video_bitrate_kbps < MIN_VIDEO_BITRATE_KBPS {
+        let audio_mb = (safe_audio_kbps * duration_secs) / KILOBITS_PER_MIB;
+        let min_total_mb = ((safe_audio_kbps + MIN_VIDEO_BITRATE_KBPS) * duration_secs) / KILOBITS_PER_MIB;
+        return Err(format!(
+            "Target size ({target_size_mb:.1} MB) is too small: lossless audio copy alone requires {audio_mb:.2} MB \
+             (minimum viable target: {min_total_mb:.1} MB)."
+        ));
+    }
+
+    Ok(video_bitrate_kbps.round() as u32)
+}
+
+/// Calculates the midpoint seek timestamp and effective input duration covered by `--frames 120`.
+pub fn compute_sample_window(
+    duration_secs: f64,
+    source_fps: f64,
+    requested_frames: u32,
+) -> (f64, u32, f64) {
+    let fps = if source_fps.is_finite() && source_fps > 0.0 {
+        source_fps
+    } else {
+        24.0
+    };
+    let frames = requested_frames.max(1);
+    let nominal_window_secs = (frames as f64) / fps;
+
+    if !duration_secs.is_finite() || duration_secs <= nominal_window_secs {
+        let clamped_duration = duration_secs.max(0.1);
+        return (0.0, frames, clamped_duration);
+    }
+
+    let seek_secs = ((duration_secs / 2.0) - (nominal_window_secs / 2.0)).max(0.0);
+    let remaining_secs = (duration_secs - seek_secs).max(0.1);
+    let actual_sample_secs = nominal_window_secs.min(remaining_secs);
+
+    (seek_secs, frames, actual_sample_secs)
+}
+
+/// Extrapolates a temporary hardware sample encode's byte size to the full clip duration,
+/// adding lossless audio stream copy overhead when applicable.
+pub fn extrapolate_estimated_size(
+    sample_size_bytes: u64,
+    sample_duration_secs: f64,
+    full_duration_secs: f64,
+    audio_bitrate_kbps: f64,
+) -> Result<(f64, f64, f64, f64), String> {
+    if sample_duration_secs <= 0.0 || !sample_duration_secs.is_finite() {
+        return Err("Sample duration must be positive for extrapolation.".to_string());
+    }
+    if full_duration_secs <= 0.0 || !full_duration_secs.is_finite() {
+        return Err("Full clip duration must be positive for extrapolation.".to_string());
+    }
+
+    let sample_mb = (sample_size_bytes as f64) / BYTES_PER_MIB;
+    let scale = full_duration_secs / sample_duration_secs;
+    let projected_video_mb = sample_mb * scale;
+
+    let safe_audio_kbps = if audio_bitrate_kbps.is_finite() && audio_bitrate_kbps > 0.0 {
+        audio_bitrate_kbps
+    } else {
+        0.0
+    };
+    let projected_audio_mb = (safe_audio_kbps * full_duration_secs) / KILOBITS_PER_MIB;
+    let projected_total_mb = projected_video_mb + projected_audio_mb;
+    let estimated_video_kbps = ((sample_size_bytes as f64) * 8.0 / 1_000.0) / sample_duration_secs;
+
+    Ok((
+        projected_video_mb,
+        projected_audio_mb,
+        projected_total_mb,
+        estimated_video_kbps,
+    ))
+}
+
+fn format_number(val: f64) -> String {
+    let rounded = (val * 100.0).round() / 100.0;
+    if (rounded - rounded.round()).abs() < 1e-6 {
+        format!("{}", rounded.round() as i64)
+    } else {
+        let s = format!("{rounded:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// Pure function assembling the exact NVEncC64 v9.43+ zero-copy VRAM pipeline CLI arguments.
+/// Returns `(args, computed_video_kbps)`.
+pub fn build_nvencc_args(
+    config: &EncodeConfig,
+    sample_spec: Option<SampleSpec>,
+) -> Result<(Vec<String>, Option<u32>), String> {
+    let input = config.input_path.trim();
+    let output = config.output_path.trim();
+    if input.is_empty() {
+        return Err("Input video path is required.".to_string());
+    }
+    if output.is_empty() {
+        return Err("Output video path is required.".to_string());
+    }
+
+    let mut args: Vec<String> = Vec::with_capacity(32);
+
+    // 1. Hardware NVDEC decoding (strictly zero-copy GPU VRAM pipeline)
+    args.push("--avhw".to_string());
+
+    // 2. Optional 5-second mid-clip sample window (`estimate_size`)
+    if let Some(sample) = sample_spec {
+        if sample.seek_secs > 0.0 {
+            args.push("--seek".to_string());
+            args.push(format!("{:.2}", sample.seek_secs));
+        }
+        args.push("--frames".to_string());
+        args.push(sample.frames.to_string());
+    }
+
+    // 3. Input source
+    args.push("-i".to_string());
+    args.push(input.to_string());
+
+    // 4. Base 10-bit AV1 NVENC output configuration
+    args.push("--codec".to_string());
+    args.push("av1".to_string());
+    args.push("--output-depth".to_string());
+    args.push("10".to_string());
+    args.push("--preset".to_string());
+    args.push("p7".to_string());
+
+    // 5. Rate Control
+    let computed_kbps = match config.rate_mode {
+        RateControlMode::TargetSize => {
+            let duration = config.source_duration_secs.unwrap_or(0.0);
+            let audio_kbps = if config.has_audio {
+                config.source_audio_kbps.unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let kbps = compute_target_video_bitrate_kbps(config.target_size_mb, duration, audio_kbps)?;
+            args.push("--vbr".to_string());
+            args.push(kbps.to_string());
+            args.push("--multipass".to_string());
+            args.push("2pass-full".to_string());
+            Some(kbps)
+        }
+        RateControlMode::Qvbr => {
+            let q = config.qvbr_quality.clamp(0.0, 63.0);
+            args.push("--qvbr".to_string());
+            args.push(format_number(q));
+            None
+        }
+    };
+
+    // 6. Automatic color metadata passthrough
+    args.push("--colormatrix".to_string());
+    args.push("auto".to_string());
+    args.push("--colorprim".to_string());
+    args.push("auto".to_string());
+    args.push("--transfer".to_string());
+    args.push("auto".to_string());
+    args.push("--colorrange".to_string());
+    args.push("auto".to_string());
+
+    // 7. VPP Stage 1: Duplicate / frozen stream-buffering frame decimation (strictly prior to interpolation)
+    if config.mpdecimate_enabled {
+        args.push("--vpp-mpdecimate".to_string());
+    }
+
+    // 8. VPP Stage 2: CUDA perceptual degrain + CAS or DetailSharpen
+    if config.texturize_enabled {
+        args.push("--vpp-degrain".to_string());
+        match config.sharpen_filter {
+            SharpenFilter::Cas => args.push("--vpp-cas".to_string()),
+            SharpenFilter::DetailSharpen => args.push("--vpp-detailsharpen".to_string()),
+        }
+    }
+
+    // 9. VPP Stage 3: RTX VSR Artifact Cleanup (1x Native Passthrough or 2560x1440 Upscaled)
+    if config.vsr_enabled {
+        let resize_arg = match config.vsr_mode {
+            VsrMode::Quality4 => "algo=ngx-vsr,vsr-quality=4".to_string(),
+            VsrMode::StreamingUltra => {
+                let strength = config.vsr_strength.clamp(0.0, 1.0);
+                format!("algo=ngx-vsr,vsr-quality=23,vsr-strength={strength:.2}")
+            }
+        };
+        args.push("--vpp-resize".to_string());
+        args.push(resize_arg);
+    }
+
+    if config.upscale_1440p {
+        args.push("--output-res".to_string());
+        args.push("2560x1440,preserve_aspect_ratio=decrease".to_string());
+    } else if config.vsr_enabled {
+        // NVEncC v9.42/v9.43+ supports ngx-vsr Q4 and Streaming Ultra (23) at 1x native resolution
+        // when output resolution matches source dimensions.
+        if let (Some(w), Some(h)) = (config.source_width, config.source_height) {
+            if w > 0 && h > 0 {
+                args.push("--output-res".to_string());
+                args.push(format!("{w}x{h}"));
+            }
+        }
+    }
+
+    // 10. VPP Stage 4: 2x Hardware Optical-Flow Frame Rate (OFA FRUC or VFX Frame Generation)
+    if config.frame_doubling_enabled {
+        match config.frame_gen_backend {
+            FrameGenBackend::OfaFruc => {
+                args.push("--vpp-fruc".to_string());
+                args.push("double".to_string());
+            }
+            FrameGenBackend::NvvfxFramegen => {
+                args.push("--vpp-nvvfx-framegen".to_string());
+                args.push("multiplier=2,autoshotchange=true".to_string());
+            }
+        }
+    }
+
+    // 11. Lossless audio stream copy (omitted during 5-second estimation sample)
+    if sample_spec.is_none() && config.has_audio {
+        args.push("--audio-copy".to_string());
+    }
+
+    // 12. Output destination
+    args.push("-o".to_string());
+    args.push(output.to_string());
+
+    Ok((args, computed_kbps))
+}
+
+/// Formats the CLI argument slice into a clean, shell-safe command preview string.
+pub fn format_cli_preview(args: &[String]) -> String {
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push("NVEncC64.exe".to_string());
+
+    for arg in args {
+        if arg.is_empty() || arg.contains([' ', '\t', '"', '\'', '&', '(', ')']) {
+            let escaped = arg.replace('"', "\\\"");
+            parts.push(format!("\"{escaped}\""));
+        } else {
+            parts.push(arg.clone());
+        }
+    }
+
+    parts.join(" ")
+}
+
+/// Builds a non-throwing `CliPreviewResponse` for real-time UI command preview updates.
+pub fn build_preview_response(config: &EncodeConfig) -> CliPreviewResponse {
+    let mut preview_cfg = config.clone();
+    if preview_cfg.input_path.trim().is_empty() {
+        preview_cfg.input_path = "<input.mp4>".to_string();
+    }
+    if preview_cfg.output_path.trim().is_empty() {
+        preview_cfg.output_path = "<output_av1.mkv>".to_string();
+    }
+
+    match build_nvencc_args(&preview_cfg, None) {
+        Ok((args, computed_video_kbps)) => CliPreviewResponse {
+            command_line: format_cli_preview(&args),
+            args,
+            computed_video_kbps,
+            validation_error: None,
+        },
+        Err(err) => CliPreviewResponse {
+            args: Vec::new(),
+            command_line: String::new(),
+            computed_video_kbps: None,
+            validation_error: Some(err),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_base_config() -> EncodeConfig {
+        EncodeConfig {
+            input_path: "C:\\Videos\\source clip.mp4".to_string(),
+            output_path: "C:\\Videos\\source clip_rtx_av1.mkv".to_string(),
+            source_width: Some(1920),
+            source_height: Some(1080),
+            source_duration_secs: Some(120.0),
+            source_fps: Some(24.0),
+            source_audio_kbps: Some(192.0),
+            has_audio: true,
+            rate_mode: RateControlMode::Qvbr,
+            target_size_mb: 50.0,
+            qvbr_quality: 48.0,
+            vsr_enabled: false,
+            vsr_mode: VsrMode::Quality4,
+            vsr_strength: 1.0,
+            upscale_1440p: false,
+            mpdecimate_enabled: false,
+            frame_doubling_enabled: false,
+            frame_gen_backend: FrameGenBackend::OfaFruc,
+            texturize_enabled: false,
+            sharpen_filter: SharpenFilter::Cas,
+        }
+    }
+
+    #[test]
+    fn test_base_qvbr_defaults_and_color_passthrough() {
+        let cfg = sample_base_config();
+        let (args, kbps) = build_nvencc_args(&cfg, None).expect("base args should build");
+        assert!(kbps.is_none());
+
+        let expected = vec![
+            "--avhw",
+            "-i",
+            "C:\\Videos\\source clip.mp4",
+            "--codec",
+            "av1",
+            "--output-depth",
+            "10",
+            "--preset",
+            "p7",
+            "--qvbr",
+            "48",
+            "--colormatrix",
+            "auto",
+            "--colorprim",
+            "auto",
+            "--transfer",
+            "auto",
+            "--colorrange",
+            "auto",
+            "--audio-copy",
+            "-o",
+            "C:\\Videos\\source clip_rtx_av1.mkv",
+        ];
+        assert_eq!(args, expected);
+
+        let preview = format_cli_preview(&args);
+        assert!(preview.starts_with("NVEncC64.exe --avhw -i \"C:\\Videos\\source clip.mp4\""));
+    }
+
+    #[test]
+    fn test_target_size_vbr_two_pass_bitrate_math() {
+        // 50 MiB * 8388.608 kbits/MiB = 419,430.4 kbits total
+        // Over 120s -> 3,495.2533 kbps total - 192.0 kbps audio = 3,303.2533 -> 3303 kbps
+        let kbps = compute_target_video_bitrate_kbps(50.0, 120.0, 192.0).unwrap();
+        assert_eq!(kbps, 3303);
+
+        let mut cfg = sample_base_config();
+        cfg.rate_mode = RateControlMode::TargetSize;
+        cfg.target_size_mb = 50.0;
+
+        let (args, computed) = build_nvencc_args(&cfg, None).unwrap();
+        assert_eq!(computed, Some(3303));
+        assert!(args.windows(2).any(|w| w == ["--vbr", "3303"]));
+        assert!(args.windows(2).any(|w| w == ["--multipass", "2pass-full"]));
+        assert!(!args.contains(&"--qvbr".to_string()));
+    }
+
+    #[test]
+    fn test_target_size_rejects_budget_smaller_than_audio_stream() {
+        // 192 kbps audio over 600s requires ~13.73 MiB alone; 5 MB target must fail cleanly
+        let err = compute_target_video_bitrate_kbps(5.0, 600.0, 192.0).unwrap_err();
+        assert!(err.contains("too small"));
+    }
+
+    #[test]
+    fn test_1x_native_rtx_vsr_passthrough_quality4_and_streaming_ultra() {
+        let mut cfg = sample_base_config();
+        cfg.vsr_enabled = true;
+        cfg.vsr_mode = VsrMode::Quality4;
+        cfg.upscale_1440p = false;
+
+        let (args_q4, _) = build_nvencc_args(&cfg, None).unwrap();
+        assert!(args_q4
+            .windows(2)
+            .any(|w| w == ["--vpp-resize", "algo=ngx-vsr,vsr-quality=4"]));
+        // 1x native passthrough explicitly preserves 1920x1080 source dimensions
+        assert!(args_q4.windows(2).any(|w| w == ["--output-res", "1920x1080"]));
+
+        // Switch to VFX SDK 1.3 Streaming Ultra (mode 23 + vsr-strength)
+        cfg.vsr_mode = VsrMode::StreamingUltra;
+        cfg.vsr_strength = 0.75;
+        let (args_ultra, _) = build_nvencc_args(&cfg, None).unwrap();
+        assert!(args_ultra
+            .windows(2)
+            .any(|w| w == ["--vpp-resize", "algo=ngx-vsr,vsr-quality=23,vsr-strength=0.75"]));
+        assert!(args_ultra
+            .windows(2)
+            .any(|w| w == ["--output-res", "1920x1080"]));
+    }
+
+    #[test]
+    fn test_upscale_1440p_overrides_native_output_res_with_aspect_ratio_preservation() {
+        let mut cfg = sample_base_config();
+        cfg.vsr_enabled = true;
+        cfg.vsr_mode = VsrMode::Quality4;
+        cfg.upscale_1440p = true;
+
+        let (args, _) = build_nvencc_args(&cfg, None).unwrap();
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--vpp-resize", "algo=ngx-vsr,vsr-quality=4"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--output-res", "2560x1440,preserve_aspect_ratio=decrease"]));
+        assert!(!args.contains(&"1920x1080".to_string()));
+    }
+
+    #[test]
+    fn test_mpdecimate_precedes_optical_flow_and_vfx_framegen() {
+        let mut cfg = sample_base_config();
+        cfg.mpdecimate_enabled = true;
+        cfg.frame_doubling_enabled = true;
+        cfg.frame_gen_backend = FrameGenBackend::OfaFruc;
+        cfg.texturize_enabled = true;
+        cfg.sharpen_filter = SharpenFilter::Cas;
+
+        let (args_fruc, _) = build_nvencc_args(&cfg, None).unwrap();
+        let mp_idx = args_fruc.iter().position(|a| a == "--vpp-mpdecimate").unwrap();
+        let degrain_idx = args_fruc.iter().position(|a| a == "--vpp-degrain").unwrap();
+        let cas_idx = args_fruc.iter().position(|a| a == "--vpp-cas").unwrap();
+        let fruc_idx = args_fruc.iter().position(|a| a == "--vpp-fruc").unwrap();
+        assert!(mp_idx < fruc_idx, "--vpp-mpdecimate must run before --vpp-fruc");
+        assert!(degrain_idx < cas_idx);
+        assert_eq!(args_fruc[fruc_idx + 1], "double");
+
+        // Switch to VFX Frame Generation + DetailSharpen
+        cfg.frame_gen_backend = FrameGenBackend::NvvfxFramegen;
+        cfg.sharpen_filter = SharpenFilter::DetailSharpen;
+        let (args_vfx, _) = build_nvencc_args(&cfg, None).unwrap();
+        let mp_idx2 = args_vfx.iter().position(|a| a == "--vpp-mpdecimate").unwrap();
+        let vfx_idx = args_vfx.iter().position(|a| a == "--vpp-nvvfx-framegen").unwrap();
+        assert!(mp_idx2 < vfx_idx, "--vpp-mpdecimate must run before --vpp-nvvfx-framegen");
+        assert_eq!(args_vfx[vfx_idx + 1], "multiplier=2,autoshotchange=true");
+        assert!(args_vfx.contains(&"--vpp-detailsharpen".to_string()));
+    }
+
+    #[test]
+    fn test_sample_mode_injects_seek_frames_and_omits_audio_copy() {
+        let cfg = sample_base_config();
+        let (seek, frames, actual_secs) = compute_sample_window(120.0, 24.0, DEFAULT_SAMPLE_FRAMES);
+        assert!((seek - 57.5).abs() < 1e-6);
+        assert_eq!(frames, 120);
+        assert!((actual_secs - 5.0).abs() < 1e-6);
+
+        let (args, _) = build_nvencc_args(
+            &cfg,
+            Some(SampleSpec {
+                seek_secs: seek,
+                frames,
+            }),
+        )
+        .unwrap();
+
+        assert!(args.windows(2).any(|w| w == ["--seek", "57.50"]));
+        assert!(args.windows(2).any(|w| w == ["--frames", "120"]));
+        assert!(!args.contains(&"--audio-copy".to_string()));
+
+        // Extrapolate 2 MiB 5-second video sample across 120s clip + 192 kbps audio
+        let sample_bytes = 2 * 1_048_576;
+        let (vid_mb, aud_mb, total_mb, est_kbps) =
+            extrapolate_estimated_size(sample_bytes, actual_secs, 120.0, 192.0).unwrap();
+        assert!((vid_mb - 48.0).abs() < 1e-6);
+        assert!((aud_mb - (192.0 * 120.0 / KILOBITS_PER_MIB)).abs() < 1e-4);
+        assert!((total_mb - (vid_mb + aud_mb)).abs() < 1e-6);
+        assert!(est_kbps > 3300.0 && est_kbps < 3400.0);
+    }
+
+    #[test]
+    fn test_audioless_clip_and_short_clip_sample_clamping() {
+        let mut cfg = sample_base_config();
+        cfg.has_audio = false;
+        cfg.source_audio_kbps = None;
+        cfg.rate_mode = RateControlMode::TargetSize;
+        cfg.target_size_mb = 10.0;
+        cfg.source_duration_secs = Some(20.0);
+
+        let (args, kbps) = build_nvencc_args(&cfg, None).unwrap();
+        assert!(!args.contains(&"--audio-copy".to_string()));
+        // 10 MiB * 8388.608 / 20s = 4194.304 -> 4194 kbps
+        assert_eq!(kbps, Some(4194));
+
+        // Short 3.0s clip at 30fps -> seek must clamp to 0.0s, actual duration 3.0s
+        let (seek, frames, actual_secs) = compute_sample_window(3.0, 30.0, DEFAULT_SAMPLE_FRAMES);
+        assert_eq!(seek, 0.0);
+        assert_eq!(frames, 120);
+        assert!((actual_secs - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_preview_response_uses_placeholders_when_paths_empty() {
+        let mut cfg = sample_base_config();
+        cfg.input_path.clear();
+        cfg.output_path.clear();
+        let preview = build_preview_response(&cfg);
+        assert!(preview.validation_error.is_none());
+        assert!(preview.command_line.contains("<input.mp4>"));
+        assert!(preview.command_line.contains("<output_av1.mkv>"));
+    }
+}
