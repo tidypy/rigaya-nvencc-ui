@@ -21,6 +21,7 @@ export interface VideoMetadata {
   hasAudio: boolean;
   fileSizeBytes: number;
   fileSizeMb: number;
+  previewStreamUrl: string | null;
 }
 
 export interface EncodeConfig {
@@ -57,18 +58,25 @@ export interface CliPreviewResponse {
   computedVideoKbps: number | null;
   outputWidth: number | null;
   outputHeight: number | null;
+  twoStageDedup: boolean;
   validationError: string | null;
 }
 
-export interface SizeEstimateResult {
+export interface ProjectedKpis {
+  avgVideoKbps: number;
   projectedTotalMb: number;
   projectedVideoMb: number;
   projectedAudioMb: number;
+  estimatedEtaSecs: number;
+  sampleFps: number;
+}
+
+export interface SizeEstimateResult {
+  kpis: ProjectedKpis;
   sampleSizeBytes: number;
   sampleDurationSecs: number;
   seekMidpointSecs: number;
   sampleFrames: number;
-  estimatedVideoKbps: number;
 }
 
 export interface PreviewRenderResult {
@@ -82,6 +90,7 @@ export interface PreviewRenderResult {
   afterFps: number;
   afterSizeMb: number;
   afterPath: string;
+  kpis: ProjectedKpis;
 }
 
 export interface EncodeProgressEvent {
@@ -92,6 +101,7 @@ export interface EncodeProgressEvent {
   fps: number;
   bitrateKbps: number | null;
   eta: string | null;
+  stageLabel: string | null;
   rawLine: string;
 }
 

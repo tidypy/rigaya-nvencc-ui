@@ -19,6 +19,7 @@ pub struct VideoMetadata {
     pub has_audio: bool,
     pub file_size_bytes: u64,
     pub file_size_mb: f64,
+    pub preview_stream_url: Option<String>,
 }
 
 /// Rate control strategy selected in the UI.
@@ -115,21 +116,31 @@ pub struct CliPreviewResponse {
     pub computed_video_kbps: Option<u32>,
     pub output_width: Option<u32>,
     pub output_height: Option<u32>,
+    pub two_stage_dedup: bool,
     pub validation_error: Option<String>,
+}
+
+/// Unified pre-render KPI projections produced by both `estimate_size` and `render_preview`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectedKpis {
+    pub avg_video_kbps: f64,
+    pub projected_total_mb: f64,
+    pub projected_video_mb: f64,
+    pub projected_audio_mb: f64,
+    pub estimated_eta_secs: f64,
+    pub sample_fps: f64,
 }
 
 /// Result of running the 5-second mid-clip Constant Quality size estimator.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SizeEstimateResult {
-    pub projected_total_mb: f64,
-    pub projected_video_mb: f64,
-    pub projected_audio_mb: f64,
+    pub kpis: ProjectedKpis,
     pub sample_size_bytes: u64,
     pub sample_duration_secs: f64,
     pub seek_midpoint_secs: f64,
     pub sample_frames: u32,
-    pub estimated_video_kbps: f64,
 }
 
 /// Metadata returned when a 5–10s Before/After comparison preview render completes.
@@ -146,6 +157,7 @@ pub struct PreviewRenderResult {
     pub after_fps: f64,
     pub after_size_mb: f64,
     pub after_path: String,
+    pub kpis: ProjectedKpis,
 }
 
 /// Kind of active NVEncC64 job for UI telemetry routing.
@@ -168,6 +180,7 @@ pub struct EncodeProgressEvent {
     pub fps: f64,
     pub bitrate_kbps: Option<f64>,
     pub eta: Option<String>,
+    pub stage_label: Option<String>,
     pub raw_line: String,
 }
 

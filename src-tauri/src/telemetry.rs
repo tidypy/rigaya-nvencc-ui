@@ -233,6 +233,7 @@ pub fn parse_ffprobe_json(
         has_audio,
         file_size_bytes,
         file_size_mb: (file_size_mb * 100.0).round() / 100.0,
+        preview_stream_url: None,
     })
 }
 
@@ -313,6 +314,7 @@ pub fn parse_nvencc_progress_line(
         fps,
         bitrate_kbps,
         eta,
+        stage_label: None,
         raw_line: line.trim().to_string(),
     })
 }

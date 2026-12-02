@@ -8,6 +8,7 @@ import {
   Play,
   X,
 } from "lucide-react";
+import { formatDuration, formatMb } from "../lib/format";
 import type { PreviewRenderResult } from "../types";
 
 interface PreviewModalProps {
@@ -38,7 +39,10 @@ export default function PreviewModal({
   const effectiveFps = Math.max(1, info.afterFps || info.beforeFps || 24);
   const frameStep = 1 / effectiveFps;
   const totalFrames = Math.max(1, Math.round(duration * effectiveFps));
-  const currentFrame = Math.min(totalFrames, Math.max(1, Math.floor(currentTime * effectiveFps) + 1));
+  const currentFrame = Math.min(
+    totalFrames,
+    Math.max(1, Math.floor(currentTime * effectiveFps) + 1),
+  );
 
   const syncBeforeToAfter = useCallback((targetTime: number) => {
     const b = beforeRef.current;
@@ -48,19 +52,25 @@ export default function PreviewModal({
     }
   }, []);
 
-  const seekBoth = useCallback((nextTime: number) => {
-    const a = afterRef.current;
-    const b = beforeRef.current;
-    if (!a || !b) return;
-    const maxDur = a.duration && Number.isFinite(a.duration) ? a.duration : duration;
-    const clamped = Math.max(0, Math.min(maxDur, nextTime));
-    a.pause();
-    b.pause();
-    setIsPlaying(false);
-    a.currentTime = clamped;
-    b.currentTime = Math.min(b.duration && Number.isFinite(b.duration) ? b.duration : clamped, clamped);
-    setCurrentTime(clamped);
-  }, [duration]);
+  const seekBoth = useCallback(
+    (nextTime: number) => {
+      const a = afterRef.current;
+      const b = beforeRef.current;
+      if (!a || !b) return;
+      const maxDur = a.duration && Number.isFinite(a.duration) ? a.duration : duration;
+      const clamped = Math.max(0, Math.min(maxDur, nextTime));
+      a.pause();
+      b.pause();
+      setIsPlaying(false);
+      a.currentTime = clamped;
+      b.currentTime = Math.min(
+        b.duration && Number.isFinite(b.duration) ? b.duration : clamped,
+        clamped,
+      );
+      setCurrentTime(clamped);
+    },
+    [duration],
+  );
 
   const togglePlay = useCallback(async () => {
     const a = afterRef.current;
@@ -87,7 +97,6 @@ export default function PreviewModal({
     }
   }, [isPlaying, duration]);
 
-  // Keyboard shortcuts: Space (play/pause), Left/Right arrows (step 1 frame), Escape (close)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -117,22 +126,40 @@ export default function PreviewModal({
     setSplitPct(Math.max(0, Math.min(100, pct)));
   };
 
+  const etaDisplay =
+    info.kpis.estimatedEtaSecs < 60
+      ? `~${info.kpis.estimatedEtaSecs.toFixed(1)}s`
+      : `~${formatDuration(info.kpis.estimatedEtaSecs)}`;
+
   return (
     <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
-      <div className="w-full max-w-6xl rounded-2xl border theme-panel shadow-2xl flex flex-col overflow-hidden max-h-[94vh]" style={{ backgroundColor: "var(--bg-app)" }}>
-        {/* Modal Header */}
+      <div
+        className="w-full max-w-6xl rounded-2xl border theme-panel shadow-2xl flex flex-col overflow-hidden max-h-[95vh]"
+        style={{ backgroundColor: "var(--bg-app)" }}
+      >
+        {/* Modal Header with Green Projected Full-Render KPIs above Resolution KPIs */}
         <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <Columns2 className="w-4 h-4 theme-accent-icon" />
-            <div>
-              <h3 className="text-xs font-bold uppercase tracking-wider theme-text-primary">
-                Before / After Hardware Preview ({info.durationSecs.toFixed(0)}s Slice @ {info.seekSecs.toFixed(1)}s)
-              </h3>
-              <p className="text-[11px] theme-text-secondary font-mono">
-                Before: {info.beforeWidth}×{info.beforeHeight} ({info.beforeFps.toFixed(1)} fps) &rarr; After:{" "}
-                <span className="theme-accent-text font-semibold">
-                  {info.afterWidth}×{info.afterHeight} ({info.afterFps.toFixed(1)} fps · {info.afterSizeMb.toFixed(2)} MB)
+          <div className="flex items-start gap-2.5">
+            <Columns2 className="w-4 h-4 theme-accent-icon mt-1 shrink-0" />
+            <div className="flex flex-col gap-0.5">
+              {/* Green Projected Full-Render KPI Bar directly above resolution line */}
+              <div className="text-xs font-mono font-bold theme-accent-text flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                <span>Est. Full File Size: {formatMb(info.kpis.projectedTotalMb)}</span>
+                <span>&middot;</span>
+                <span>Avg Bitrate: {info.kpis.avgVideoKbps.toFixed(0)} kbps</span>
+                <span>&middot;</span>
+                <span>
+                  Est. Full Render ETA: {etaDisplay} ({info.kpis.sampleFps.toFixed(1)} fps)
                 </span>
+              </div>
+
+              {/* Existing Slice & Resolution Details below */}
+              <p className="text-[11px] theme-text-secondary font-mono">
+                Slice {formatDuration(info.seekSecs)} &rarr;{" "}
+                {formatDuration(info.seekSecs + info.durationSecs)} ({info.durationSecs.toFixed(0)}s)
+                {"  |  "}Before: {info.beforeWidth}×{info.beforeHeight} (
+                {info.beforeFps.toFixed(1)} fps) &rarr; After: {info.afterWidth}×{info.afterHeight} (
+                {info.afterFps.toFixed(1)} fps · Slice {info.afterSizeMb.toFixed(2)} MB)
               </p>
             </div>
           </div>
@@ -151,7 +178,7 @@ export default function PreviewModal({
               type="button"
               onClick={onClose}
               className="p-1.5 rounded-lg border theme-control cursor-pointer"
-              title="Close Preview (Esc)"
+              title="Close Preview (Esc) — Projected KPIs stay visible in Hardware Telemetry"
             >
               <X className="w-4 h-4" />
             </button>
@@ -181,14 +208,14 @@ export default function PreviewModal({
             style={{
               aspectRatio: `${info.afterWidth || 16} / ${info.afterHeight || 9}`,
             }}
-            className="relative max-h-[64vh] max-w-full w-auto h-auto mx-auto cursor-ew-resize overflow-hidden rounded-lg border border-zinc-800"
+            className="relative max-h-[62vh] max-w-full w-auto h-auto mx-auto cursor-ew-resize overflow-hidden rounded-lg border border-zinc-800"
           >
-            {/* Invisible sizing spacer so aspect-ratio container fills available space cleanly */}
+            {/* Invisible sizing spacer */}
             <video
               src={afterUrl}
               muted
               playsInline
-              className="opacity-0 pointer-events-none max-h-[64vh] max-w-full w-auto h-auto block"
+              className="opacity-0 pointer-events-none max-h-[62vh] max-w-full w-auto h-auto block"
             />
 
             {/* Bottom Full Layer: AFTER (RTX Enhanced) */}
@@ -291,7 +318,6 @@ export default function PreviewModal({
               </button>
             </div>
 
-            {/* Frame-Exact Timeline Scrubber */}
             <input
               type="range"
               min={0}

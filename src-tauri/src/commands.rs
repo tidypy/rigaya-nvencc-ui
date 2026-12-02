@@ -14,14 +14,16 @@ use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 
 use crate::cli_builder::{
-    build_nvencc_args, build_preview_response, compute_sample_window, extrapolate_estimated_size,
-    resolve_output_dimensions, summarize_applied_upgrades, SampleSpec, BYTES_PER_MIB,
-    DEFAULT_SAMPLE_FRAMES,
+    build_nvencc_args, build_preview_response, build_stage1_dedup_args, compute_clamped_slice,
+    compute_projected_kpis, push_slice_args, requires_two_stage_dedup, resolve_output_dimensions,
+    select_slice_window, summarize_applied_upgrades, SampleSpec, SliceWindow, BYTES_PER_MIB,
+    DEFAULT_SAMPLE_SECS,
 };
 use crate::models::{
     CliPreviewResponse, EncodeConfig, EncodeFinishedEvent, EncodeLogEvent, JobKind,
     PreviewRenderResult, RateControlMode, SidecarStatus, SizeEstimateResult, VideoMetadata,
 };
+use crate::streamer::LocalMediaServer;
 use crate::telemetry::{
     parse_ffprobe_json, parse_nvencc_progress_line, parse_nvencc_summary_line, split_stderr_lines,
 };
@@ -156,7 +158,7 @@ impl PreviewStore {
     }
 }
 
-/// RAII temporary file guard that deletes the estimation sample file on scope exit.
+/// RAII temporary file guard that deletes temporary intermediate/sample files on scope exit.
 struct TempFileGuard(PathBuf);
 
 impl Drop for TempFileGuard {
@@ -173,6 +175,23 @@ struct PipelineRunStats {
     encoded_frames: Option<u64>,
     avg_fps: Option<f64>,
     last_progress_frames: Option<u64>,
+}
+
+#[derive(Clone)]
+struct ProgressTransform {
+    pct_offset: f64,
+    pct_scale: f64,
+    stage_label: Option<String>,
+}
+
+impl Default for ProgressTransform {
+    fn default() -> Self {
+        Self {
+            pct_offset: 0.0,
+            pct_scale: 1.0,
+            stage_label: None,
+        }
+    }
 }
 
 fn resolve_execution_dirs(app: &AppHandle) -> (Option<PathBuf>, String) {
@@ -233,6 +252,11 @@ fn paths_refer_to_same_file(a: &str, b: &str) -> bool {
         return ca == cb;
     }
     a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+fn is_seek_keyframe_eof_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("no video packets found") || lower.contains("failed to get first frame position")
 }
 
 #[tauri::command]
@@ -351,7 +375,11 @@ pub fn read_preview_video(store: State<'_, PreviewStore>, slot: String) -> Resul
 }
 
 #[tauri::command]
-pub async fn probe_video(app: AppHandle, file_path: String) -> Result<VideoMetadata, String> {
+pub async fn probe_video(
+    app: AppHandle,
+    streamer: State<'_, Option<LocalMediaServer>>,
+    file_path: String,
+) -> Result<VideoMetadata, String> {
     let trimmed = file_path.trim();
     if trimmed.is_empty() {
         return Err("No video file path provided.".to_string());
@@ -400,7 +428,11 @@ pub async fn probe_video(app: AppHandle, file_path: String) -> Result<VideoMetad
     }
 
     let stdout_json = String::from_utf8_lossy(&output.stdout);
-    parse_ffprobe_json(trimmed, fallback_size, &stdout_json)
+    let mut meta = parse_ffprobe_json(trimmed, fallback_size, &stdout_json)?;
+    if let Some(ref srv) = *streamer.inner() {
+        meta.preview_stream_url = Some(srv.set_active_video(path_obj.to_path_buf()));
+    }
+    Ok(meta)
 }
 
 async fn execute_nvencc_pipeline(
@@ -409,6 +441,7 @@ async fn execute_nvencc_pipeline(
     args: Vec<String>,
     job_kind: JobKind,
     expected_total_frames: Option<u64>,
+    transform: ProgressTransform,
 ) -> Result<PipelineRunStats, String> {
     let (exe_dir, augmented_path) = resolve_execution_dirs(app);
     verify_sidecar_not_stub(exe_dir.as_deref(), "NVEncC64")?;
@@ -450,10 +483,14 @@ async fn execute_nvencc_pipeline(
                         stats.avg_fps = Some(fps);
                     }
 
-                    if let Some(progress) =
+                    if let Some(mut progress) =
                         parse_nvencc_progress_line(&line, job_kind, expected_total_frames)
                     {
                         stats.last_progress_frames = Some(progress.frames_done);
+                        progress.percent = (transform.pct_offset
+                            + progress.percent * transform.pct_scale)
+                            .clamp(0.0, 100.0);
+                        progress.stage_label = transform.stage_label.clone();
                         let _ = app.emit("encode-progress", &progress);
                     } else {
                         let _ = app.emit(
@@ -514,6 +551,193 @@ async fn execute_nvencc_pipeline(
     }
 }
 
+async fn execute_configured_pass_once(
+    app: &AppHandle,
+    manager: &ProcessManager,
+    config: &EncodeConfig,
+    job_kind: JobKind,
+    slice_params: Option<(f64, u32, u32, u32, bool)>,
+    pct_offset: f64,
+    pct_scale: f64,
+    force_trim: bool,
+) -> Result<(PipelineRunStats, f64), String> {
+    let two_stage = requires_two_stage_dedup(config);
+    let started = Instant::now();
+
+    if two_stage {
+        let pid = std::process::id();
+        let seq = NEXT_JOB_ID.fetch_add(1, Ordering::SeqCst);
+        let stage1_path = env::temp_dir().join(format!("rigaya_stage1_dedup_{pid}_{seq}.mkv"));
+        let _stage1_guard = TempFileGuard(stage1_path.clone());
+
+        let (slice_win, base_frames, short_gop, copy_audio) = match slice_params {
+            Some((seek_s, sf, ef, fc, sg)) => (
+                select_slice_window(seek_s, sf, ef, fc, force_trim),
+                Some(fc as u64),
+                sg,
+                false,
+            ),
+            None => {
+                let est = match (config.source_duration_secs, config.source_fps) {
+                    (Some(d), Some(f)) if d > 0.0 && f > 0.0 => Some((d * f).round() as u64),
+                    _ => None,
+                };
+                (SliceWindow::FullInput, est, false, config.has_audio)
+            }
+        };
+
+        let stage1_args = build_stage1_dedup_args(
+            &config.input_path,
+            &stage1_path.to_string_lossy(),
+            slice_win,
+            copy_audio,
+        );
+
+        let s1_stats = execute_nvencc_pipeline(
+            app,
+            manager,
+            stage1_args,
+            job_kind,
+            base_frames,
+            ProgressTransform {
+                pct_offset,
+                pct_scale: pct_scale * 0.30,
+                stage_label: Some("Stage 1/2 · Stripping Duplicate Frames".to_string()),
+            },
+        )
+        .await?;
+
+        if s1_stats.was_cancelled {
+            return Ok((s1_stats, started.elapsed().as_secs_f64()));
+        }
+
+        let mut stage2_cfg = config.clone();
+        stage2_cfg.input_path = stage1_path.to_string_lossy().to_string();
+        stage2_cfg.mpdecimate_enabled = false;
+
+        let stage2_sample = if slice_params.is_some() {
+            Some(SampleSpec {
+                window: SliceWindow::FullInput,
+                short_gop,
+            })
+        } else {
+            None
+        };
+
+        let (stage2_args, _) = build_nvencc_args(&stage2_cfg, stage2_sample)?;
+        let expected_s2 = s1_stats
+            .encoded_frames
+            .map(|f| f * 2)
+            .or_else(|| base_frames.map(|f| f * 2));
+
+        let s2_stats = execute_nvencc_pipeline(
+            app,
+            manager,
+            stage2_args,
+            job_kind,
+            expected_s2,
+            ProgressTransform {
+                pct_offset: pct_offset + pct_scale * 30.0,
+                pct_scale: pct_scale * 0.70,
+                stage_label: Some("Stage 2/2 · Enhancing + VFX FrameGen".to_string()),
+            },
+        )
+        .await?;
+
+        Ok((s2_stats, started.elapsed().as_secs_f64()))
+    } else {
+        let (sample_spec, expected_frames) = match slice_params {
+            Some((seek_s, sf, ef, fc, sg)) => {
+                let win = select_slice_window(seek_s, sf, ef, fc, force_trim);
+                let exp = if config.frame_doubling_enabled {
+                    (fc as u64) * 2
+                } else {
+                    fc as u64
+                };
+                (
+                    Some(SampleSpec {
+                        window: win,
+                        short_gop: sg,
+                    }),
+                    Some(exp),
+                )
+            }
+            None => {
+                let exp = match (config.source_duration_secs, config.source_fps) {
+                    (Some(d), Some(fps)) if d > 0.0 && fps > 0.0 => {
+                        let base = (d * fps).round() as u64;
+                        Some(if config.frame_doubling_enabled {
+                            base * 2
+                        } else {
+                            base
+                        })
+                    }
+                    _ => None,
+                };
+                (None, exp)
+            }
+        };
+
+        let (args, _) = build_nvencc_args(config, sample_spec)?;
+        let stats = execute_nvencc_pipeline(
+            app,
+            manager,
+            args,
+            job_kind,
+            expected_frames,
+            ProgressTransform {
+                pct_offset,
+                pct_scale,
+                stage_label: None,
+            },
+        )
+        .await?;
+
+        Ok((stats, started.elapsed().as_secs_f64()))
+    }
+}
+
+/// Runs a sample, preview, or full encode pass (handling automatic 2-stage `mpdecimate -> nvvfx-framegen`
+/// chaining AND automatic fallback from `--seek` to frame-exact `--trim` if a deep seek hits EOF).
+async fn execute_configured_pass(
+    app: &AppHandle,
+    manager: &ProcessManager,
+    config: &EncodeConfig,
+    job_kind: JobKind,
+    slice_params: Option<(f64, u32, u32, u32, bool)>,
+    pct_offset: f64,
+    pct_scale: f64,
+) -> Result<(PipelineRunStats, f64), String> {
+    match execute_configured_pass_once(
+        app,
+        manager,
+        config,
+        job_kind,
+        slice_params,
+        pct_offset,
+        pct_scale,
+        false,
+    )
+    .await
+    {
+        Ok(res) => Ok(res),
+        Err(err) if slice_params.is_some() && is_seek_keyframe_eof_error(&err) => {
+            execute_configured_pass_once(
+                app,
+                manager,
+                config,
+                job_kind,
+                slice_params,
+                pct_offset,
+                pct_scale,
+                true,
+            )
+            .await
+        }
+        Err(err) => Err(err),
+    }
+}
+
 #[tauri::command]
 pub async fn render_preview(
     app: AppHandle,
@@ -532,90 +756,99 @@ pub async fn render_preview(
     let src_h = config.source_height.unwrap_or(1080);
     let src_fps = config.source_fps.unwrap_or(24.0).max(1.0);
 
-    let clamped_dur = duration_secs.clamp(1.0, 12.0).min(total_dur.max(0.5));
-    let max_seek = (total_dur - clamped_dur).max(0.0);
-    let safe_seek = seek_secs.clamp(0.0, max_seek);
-    let input_frames = ((clamped_dur * src_fps).round() as u32).max(1);
+    let (safe_seek, actual_dur, start_frame, end_frame, input_frames) =
+        compute_clamped_slice(total_dur, src_fps, seek_secs, duration_secs.clamp(1.0, 15.0));
 
     let pid = std::process::id();
     let seq = NEXT_JOB_ID.fetch_add(1, Ordering::SeqCst);
     let before_path = env::temp_dir().join(format!("rigaya_preview_before_{pid}_{seq}.mp4"));
     let after_path = env::temp_dir().join(format!("rigaya_preview_after_{pid}_{seq}.mp4"));
 
-    // 1. Cut near-lossless H.264 "Before" reference MP4 slice with short GOP for instant frame scrubbing
-    let mut before_args: Vec<String> = Vec::with_capacity(24);
-    before_args.push("--avhw".to_string());
-    if safe_seek > 0.0 {
-        before_args.push("--seek".to_string());
-        before_args.push(format!("{safe_seek:.2}"));
-    }
-    before_args.push("--frames".to_string());
-    before_args.push(input_frames.to_string());
-    before_args.push("-i".to_string());
-    before_args.push(config.input_path.trim().to_string());
-    before_args.push("--codec".to_string());
-    before_args.push("h264".to_string());
-    before_args.push("--preset".to_string());
-    before_args.push("p1".to_string());
-    before_args.push("--qvbr".to_string());
-    before_args.push("14".to_string());
-    before_args.push("--gop-len".to_string());
-    before_args.push("12".to_string());
-    before_args.push("--colormatrix".to_string());
-    before_args.push("auto".to_string());
-    before_args.push("--colorprim".to_string());
-    before_args.push("auto".to_string());
-    before_args.push("--transfer".to_string());
-    before_args.push("auto".to_string());
-    before_args.push("--colorrange".to_string());
-    before_args.push("auto".to_string());
-    before_args.push("-o".to_string());
-    before_args.push(before_path.to_string_lossy().to_string());
-
     let manager = state.inner().clone();
-    let b_stats = execute_nvencc_pipeline(
+
+    // 1. Cut near-lossless H.264 "Before" reference MP4 slice (with automatic `--trim` fallback)
+    let build_before = |force_trim: bool| -> Vec<String> {
+        let mut b_args = Vec::with_capacity(24);
+        b_args.push("--avhw".to_string());
+        push_slice_args(
+            &mut b_args,
+            select_slice_window(safe_seek, start_frame, end_frame, input_frames, force_trim),
+        );
+        b_args.push("-i".to_string());
+        b_args.push(config.input_path.trim().to_string());
+        b_args.push("--codec".to_string());
+        b_args.push("h264".to_string());
+        b_args.push("--preset".to_string());
+        b_args.push("p1".to_string());
+        b_args.push("--qvbr".to_string());
+        b_args.push("14".to_string());
+        b_args.push("--gop-len".to_string());
+        b_args.push("12".to_string());
+        b_args.push("--colormatrix".to_string());
+        b_args.push("auto".to_string());
+        b_args.push("--colorprim".to_string());
+        b_args.push("auto".to_string());
+        b_args.push("--transfer".to_string());
+        b_args.push("auto".to_string());
+        b_args.push("--colorrange".to_string());
+        b_args.push("auto".to_string());
+        b_args.push("-o".to_string());
+        b_args.push(before_path.to_string_lossy().to_string());
+        b_args
+    };
+
+    let b_transform = ProgressTransform {
+        pct_offset: 0.0,
+        pct_scale: 0.25,
+        stage_label: Some("Cutting Reference Slice".to_string()),
+    };
+
+    let b_stats = match execute_nvencc_pipeline(
         &app,
         &manager,
-        before_args,
+        build_before(false),
         JobKind::Preview,
         Some(input_frames as u64),
+        b_transform.clone(),
     )
-    .await?;
+    .await
+    {
+        Ok(s) => s,
+        Err(err) if is_seek_keyframe_eof_error(&err) => {
+            execute_nvencc_pipeline(
+                &app,
+                &manager,
+                build_before(true),
+                JobKind::Preview,
+                Some(input_frames as u64),
+                b_transform,
+            )
+            .await?
+        }
+        Err(err) => return Err(err),
+    };
 
     if b_stats.was_cancelled {
         let _ = fs::remove_file(&before_path);
         return Err("Preview render cancelled by user.".to_string());
     }
 
-    // 2. Render "After" MP4 slice through the exact active RTX GPU pipeline
+    // 2. Render "After" MP4 slice through exact active RTX pipeline (including 2-stage dedup if needed)
     let mut after_cfg = config.clone();
     after_cfg.output_path = after_path.to_string_lossy().to_string();
 
-    let (after_args, _) = build_nvencc_args(
-        &after_cfg,
-        Some(SampleSpec {
-            seek_secs: safe_seek,
-            frames: input_frames,
-            short_gop: true,
-        }),
-    )?;
-
-    let expected_after_frames = if after_cfg.frame_doubling_enabled {
-        (input_frames as u64) * 2
-    } else {
-        input_frames as u64
-    };
-
-    let a_stats = match execute_nvencc_pipeline(
+    let (a_stats, after_elapsed_secs) = match execute_configured_pass(
         &app,
         &manager,
-        after_args,
+        &after_cfg,
         JobKind::Preview,
-        Some(expected_after_frames),
+        Some((safe_seek, start_frame, end_frame, input_frames, true)),
+        25.0,
+        0.75,
     )
     .await
     {
-        Ok(s) => s,
+        Ok(pair) => pair,
         Err(err) => {
             let _ = fs::remove_file(&before_path);
             let _ = fs::remove_file(&after_path);
@@ -642,11 +875,40 @@ pub async fn render_preview(
         src_fps
     };
 
+    let measured_fps = a_stats.avg_fps.unwrap_or_else(|| {
+        let out_f = a_stats
+            .encoded_frames
+            .unwrap_or(if after_cfg.frame_doubling_enabled {
+                (input_frames as u64) * 2
+            } else {
+                input_frames as u64
+            });
+        (out_f as f64) / after_elapsed_secs.max(0.1)
+    });
+
+    let audio_kbps = if config.has_audio {
+        config.source_audio_kbps.unwrap_or(0.0)
+    } else {
+        0.0
+    };
+
+    let kpis = compute_projected_kpis(
+        after_bytes,
+        actual_dur,
+        total_dur,
+        audio_kbps,
+        measured_fps,
+        src_fps,
+        after_cfg.frame_doubling_enabled,
+        config.rate_mode == RateControlMode::TargetSize,
+        requires_two_stage_dedup(&after_cfg),
+    )?;
+
     preview_store.set_pair(before_path, after_path.clone());
 
     Ok(PreviewRenderResult {
         seek_secs: (safe_seek * 100.0).round() / 100.0,
-        duration_secs: (clamped_dur * 100.0).round() / 100.0,
+        duration_secs: (actual_dur * 100.0).round() / 100.0,
         before_width: src_w,
         before_height: src_h,
         before_fps: src_fps,
@@ -655,6 +917,7 @@ pub async fn render_preview(
         after_fps,
         after_size_mb,
         after_path: after_path.to_string_lossy().to_string(),
+        kpis,
     })
 }
 
@@ -668,9 +931,10 @@ pub async fn estimate_size(
     if duration <= 0.0 {
         return Err("Probe a valid video clip before running size estimation.".to_string());
     }
-    let source_fps = config.source_fps.unwrap_or(24.0);
-    let (seek_secs, sample_frames, actual_sample_secs) =
-        compute_sample_window(duration, source_fps, DEFAULT_SAMPLE_FRAMES);
+    let source_fps = config.source_fps.unwrap_or(24.0).max(1.0);
+    let mid_request = ((duration / 2.0) - (DEFAULT_SAMPLE_SECS / 2.0)).max(0.0);
+    let (safe_seek, actual_sample_secs, start_frame, end_frame, sample_frames) =
+        compute_clamped_slice(duration, source_fps, mid_request, DEFAULT_SAMPLE_SECS);
 
     let unique_id = NEXT_JOB_ID.fetch_add(1, Ordering::SeqCst);
     let temp_path = env::temp_dir().join(format!(
@@ -684,25 +948,17 @@ pub async fn estimate_size(
     sample_cfg.rate_mode = RateControlMode::Qvbr;
     sample_cfg.output_path = temp_path.to_string_lossy().to_string();
 
-    let (args, _) = build_nvencc_args(
-        &sample_cfg,
-        Some(SampleSpec {
-            seek_secs,
-            frames: sample_frames,
-            short_gop: false,
-        }),
-    )?;
-
-    let expected_out_frames = if sample_cfg.frame_doubling_enabled {
-        Some((sample_frames as u64) * 2)
-    } else {
-        Some(sample_frames as u64)
-    };
-
     let manager = state.inner().clone();
-    let run_stats =
-        execute_nvencc_pipeline(&app, &manager, args, JobKind::Estimate, expected_out_frames)
-            .await?;
+    let (run_stats, sample_elapsed_secs) = execute_configured_pass(
+        &app,
+        &manager,
+        &sample_cfg,
+        JobKind::Estimate,
+        Some((safe_seek, start_frame, end_frame, sample_frames, false)),
+        0.0,
+        1.0,
+    )
+    .await?;
 
     if run_stats.was_cancelled {
         let _ = app.emit(
@@ -734,29 +990,34 @@ pub async fn estimate_size(
         return Err("Temporary sample encode produced a 0-byte file.".to_string());
     }
 
+    let measured_fps = run_stats.avg_fps.unwrap_or_else(|| {
+        let out_f = run_stats
+            .encoded_frames
+            .unwrap_or(if sample_cfg.frame_doubling_enabled {
+                (sample_frames as u64) * 2
+            } else {
+                sample_frames as u64
+            });
+        (out_f as f64) / sample_elapsed_secs.max(0.1)
+    });
+
     let audio_kbps = if config.has_audio {
         config.source_audio_kbps.unwrap_or(0.0)
     } else {
         0.0
     };
 
-    let (vid_mb, aud_mb, total_mb, est_kbps) = extrapolate_estimated_size(
+    let kpis = compute_projected_kpis(
         sample_size_bytes,
         actual_sample_secs,
         duration,
         audio_kbps,
+        measured_fps,
+        source_fps,
+        sample_cfg.frame_doubling_enabled,
+        false,
+        requires_two_stage_dedup(&sample_cfg),
     )?;
-
-    let result = SizeEstimateResult {
-        projected_total_mb: (total_mb * 100.0).round() / 100.0,
-        projected_video_mb: (vid_mb * 100.0).round() / 100.0,
-        projected_audio_mb: (aud_mb * 100.0).round() / 100.0,
-        sample_size_bytes,
-        sample_duration_secs: (actual_sample_secs * 100.0).round() / 100.0,
-        seek_midpoint_secs: (seek_secs * 100.0).round() / 100.0,
-        sample_frames,
-        estimated_video_kbps: (est_kbps * 10.0).round() / 10.0,
-    };
 
     let _ = app.emit(
         "encode-finished",
@@ -765,18 +1026,24 @@ pub async fn estimate_size(
             status: "completed".to_string(),
             output_path: None,
             source_size_mb: config.source_size_mb,
-            output_size_mb: Some(result.projected_total_mb),
+            output_size_mb: Some(kpis.projected_total_mb),
             compression_ratio_pct: None,
             elapsed_secs: None,
-            avg_fps: run_stats.avg_fps,
+            avg_fps: Some(kpis.sample_fps),
             encoded_frames: run_stats.encoded_frames,
             realtime_speed_x: None,
             applied_upgrades: Vec::new(),
-            message: format!("Estimated output size: {:.2} MB", result.projected_total_mb),
+            message: format!("Estimated output size: {:.2} MB", kpis.projected_total_mb),
         },
     );
 
-    Ok(result)
+    Ok(SizeEstimateResult {
+        kpis,
+        sample_size_bytes,
+        sample_duration_secs: (actual_sample_secs * 100.0).round() / 100.0,
+        seek_midpoint_secs: (safe_seek * 100.0).round() / 100.0,
+        sample_frames,
+    })
 }
 
 #[tauri::command]
@@ -799,20 +1066,6 @@ pub async fn run_encode(
         }
     }
 
-    let (args, _) = build_nvencc_args(&config, None)?;
-
-    let expected_total_frames = match (config.source_duration_secs, config.source_fps) {
-        (Some(d), Some(fps)) if d > 0.0 && fps > 0.0 => {
-            let base = (d * fps).round() as u64;
-            if config.frame_doubling_enabled {
-                Some(base * 2)
-            } else {
-                Some(base)
-            }
-        }
-        _ => None,
-    };
-
     let source_size_mb = config.source_size_mb.or_else(|| {
         Path::new(config.input_path.trim())
             .metadata()
@@ -820,13 +1073,10 @@ pub async fn run_encode(
             .map(|m| ((m.len() as f64) / BYTES_PER_MIB * 100.0).round() / 100.0)
     });
 
-    let started_at = Instant::now();
     let manager = state.inner().clone();
-
-    match execute_nvencc_pipeline(&app, &manager, args, JobKind::Encode, expected_total_frames)
-        .await
-    {
-        Ok(stats) if stats.was_cancelled => {
+    match execute_configured_pass(&app, &manager, &config, JobKind::Encode, None, 0.0, 1.0).await {
+        Ok((stats, elapsed_raw)) if stats.was_cancelled => {
+            let _ = elapsed_raw;
             if out_path.exists() {
                 let _ = fs::remove_file(out_path);
             }
@@ -847,8 +1097,8 @@ pub async fn run_encode(
             let _ = app.emit("encode-finished", &finished);
             Ok(finished)
         }
-        Ok(stats) => {
-            let elapsed_secs = ((started_at.elapsed().as_secs_f64()) * 10.0).round() / 10.0;
+        Ok((stats, elapsed_raw)) => {
+            let elapsed_secs = (elapsed_raw * 10.0).round() / 10.0;
             let out_mb = out_path
                 .metadata()
                 .ok()

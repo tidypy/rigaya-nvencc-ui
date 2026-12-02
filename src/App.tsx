@@ -63,6 +63,7 @@ import type {
   FrameGenBackend,
   JobKind,
   PreviewRenderResult,
+  ProjectedKpis,
   RateControlMode,
   ResTier,
   SharpenFilter,
@@ -145,15 +146,16 @@ export default function App() {
   const [organicGrainEnabled, setOrganicGrainEnabled] = useState<boolean>(false);
   const [grainDitherStrength, setGrainDitherStrength] = useState<number>(14);
 
-  // Rate control & estimator state
+  // Rate control & unified Projected KPIs state (shared by Estimate Size & Preview!)
   const [rateMode, setRateMode] = useState<RateControlMode>("qvbr");
   const [targetSizeMb, setTargetSizeMb] = useState<number>(50);
   const [qvbrQuality, setQvbrQuality] = useState<number>(48);
-  const [estimateResult, setEstimateResult] = useState<SizeEstimateResult | null>(null);
+  const [projectedKpis, setProjectedKpis] = useState<ProjectedKpis | null>(null);
 
-  // Before / After 5-10s Interactive Preview state
+  // Before / After 5-10s Interactive Preview & Live Scene Thumbnail state
   const [previewDuration, setPreviewDuration] = useState<5 | 10>(5);
   const [previewSeekSecs, setPreviewSeekSecs] = useState<number>(0);
+  const [thumbVideoError, setThumbVideoError] = useState<boolean>(false);
   const [previewInfo, setPreviewInfo] = useState<PreviewRenderResult | null>(null);
   const [previewBeforeUrl, setPreviewBeforeUrl] = useState<string | null>(null);
   const [previewAfterUrl, setPreviewAfterUrl] = useState<string | null>(null);
@@ -166,6 +168,7 @@ export default function App() {
     computedVideoKbps: null,
     outputWidth: null,
     outputHeight: null,
+    twoStageDedup: false,
     validationError: null,
   });
   const [cliExpanded, setCliExpanded] = useState<boolean>(true);
@@ -185,6 +188,7 @@ export default function App() {
 
   const logEndRef = useRef<HTMLDivElement | null>(null);
   const themeDropdownRef = useRef<HTMLDivElement | null>(null);
+  const thumbVideoRef = useRef<HTMLVideoElement | null>(null);
   const customOutputFolderRef = useRef<string>("");
   customOutputFolderRef.current = customOutputFolder;
 
@@ -272,9 +276,9 @@ export default function App() {
     ],
   );
 
-  // Clear stale size estimate & stale preview whenever filters, resolution, clip, or rate settings change
+  // Clear stale projected KPIs & stale preview blobs whenever settings change
   useEffect(() => {
-    setEstimateResult(null);
+    setProjectedKpis(null);
     revokePreviewBlobs();
   }, [
     inputPath,
@@ -296,6 +300,37 @@ export default function App() {
     grainDitherStrength,
     revokePreviewBlobs,
   ]);
+
+  // Smartly compute the clamped preview window so dragging slider to the very end + choosing 10s
+  // automatically previews the last 10 seconds without ever throwing an error
+  const effectivePreviewWindow = useMemo(() => {
+    if (!metadata || metadata.durationSecs <= 0) {
+      return { start: 0, end: previewDuration, len: previewDuration, clampedAtEnd: false };
+    }
+    const actualLen = Math.min(previewDuration, metadata.durationSecs);
+    const maxStart = Math.max(0, metadata.durationSecs - actualLen);
+    const start = Math.max(0, Math.min(previewSeekSecs, maxStart));
+    const end = Math.min(metadata.durationSecs, start + actualLen);
+    const clampedAtEnd = previewSeekSecs > maxStart + 0.1;
+    return { start, end, len: actualLen, clampedAtEnd };
+  }, [metadata, previewDuration, previewSeekSecs]);
+
+  // Sync live scene thumbnail `<video>` to the slider position in real time
+  useEffect(() => {
+    const vid = thumbVideoRef.current;
+    if (!vid || !metadata?.previewStreamUrl || thumbVideoError) return;
+    const target = Math.min(
+      Math.max(0, previewSeekSecs),
+      Math.max(0, (metadata.durationSecs || 0) - 0.05),
+    );
+    if (Number.isFinite(target) && Math.abs(vid.currentTime - target) > 0.04) {
+      try {
+        vid.currentTime = target;
+      } catch {
+        // Ignore until metadata loads
+      }
+    }
+  }, [previewSeekSecs, metadata, thumbVideoError]);
 
   const refreshSidecarStatus = useCallback(async () => {
     if (!isTauri()) return;
@@ -323,6 +358,7 @@ export default function App() {
           computedVideoKbps: null,
           outputWidth: null,
           outputHeight: null,
+          twoStageDedup: false,
           validationError: null,
         });
         return;
@@ -342,6 +378,7 @@ export default function App() {
             computedVideoKbps: null,
             outputWidth: null,
             outputHeight: null,
+            twoStageDedup: false,
             validationError: String(err),
           });
         }
@@ -367,9 +404,10 @@ export default function App() {
       ),
     );
     setStatusBanner(null);
-    setEstimateResult(null);
+    setProjectedKpis(null);
     setCompletedKpi(null);
     setProgress(null);
+    setThumbVideoError(false);
 
     if (!isTauri()) return;
 
@@ -479,6 +517,57 @@ export default function App() {
       logEndRef.current.scrollIntoView({ behavior: "smooth" });
     }
   }, [logs, logsExpanded]);
+
+  // 1-Click Scenario Recipe Presets to eliminate beginner guesswork
+  const applyRecipe = (recipe: "clean_1x" | "rescue_lowres" | "smooth_stutter" | "tame_over_ai") => {
+    if (isBusy) return;
+    if (recipe === "clean_1x") {
+      setVsrEnabled(true);
+      setVsrMode("quality4");
+      setResizeEnabled(false);
+      setMpdecimateEnabled(false);
+      setFrameDoublingEnabled(false);
+      setDegrainEnabled(false);
+      setSharpenEnabled(false);
+      setOrganicGrainEnabled(true);
+      setGrainDitherStrength(8);
+      setRateMode("qvbr");
+      setQvbrQuality(36);
+    } else if (recipe === "rescue_lowres") {
+      setVsrEnabled(true);
+      setVsrMode("streaming_ultra");
+      setVsrStrength(0.8);
+      setResizeEnabled(true);
+      setTargetResTier(1440);
+      setDegrainEnabled(false);
+      setSharpenEnabled(true);
+      setSharpenFilter("cas");
+      setOrganicGrainEnabled(true);
+      setGrainDitherStrength(14);
+      setRateMode("qvbr");
+      setQvbrQuality(36);
+    } else if (recipe === "smooth_stutter") {
+      setVsrEnabled(true);
+      setVsrMode("quality4");
+      setMpdecimateEnabled(true);
+      setFrameDoublingEnabled(true);
+      setFrameGenBackend("ofa_fruc");
+      setOrganicGrainEnabled(false);
+      setRateMode("qvbr");
+      setQvbrQuality(38);
+    } else if (recipe === "tame_over_ai") {
+      setVsrEnabled(true);
+      setVsrMode("quality4");
+      setResizeEnabled(true);
+      setTargetResTier(1080);
+      setDegrainEnabled(false);
+      setSharpenEnabled(false);
+      setOrganicGrainEnabled(true);
+      setGrainDitherStrength(16);
+      setRateMode("qvbr");
+      setQvbrQuality(32);
+    }
+  };
 
   const handleBrowseInput = async () => {
     if (!isTauri() || activeJob) return;
@@ -593,7 +682,7 @@ export default function App() {
     try {
       const info = await invoke<PreviewRenderResult>("render_preview", {
         config: encodeConfig,
-        seekSecs: previewSeekSecs,
+        seekSecs: effectivePreviewWindow.start,
         durationSecs: previewDuration,
       });
 
@@ -614,6 +703,7 @@ export default function App() {
         return aUrl;
       });
       setPreviewInfo(info);
+      setProjectedKpis(info.kpis);
       setPreviewModalOpen(true);
     } catch (err) {
       const msg = String(err);
@@ -644,11 +734,7 @@ export default function App() {
       const result = await invoke<SizeEstimateResult>("estimate_size", {
         config: encodeConfig,
       });
-      setEstimateResult(result);
-      setStatusBanner({
-        tone: "success",
-        text: `5s mid-clip hardware sample complete — projected output size: ${result.projectedTotalMb.toFixed(2)} MB.`,
-      });
+      setProjectedKpis(result.kpis);
     } catch (err) {
       const msg = String(err);
       if (!msg.toLowerCase().includes("cancelled")) {
@@ -724,30 +810,12 @@ export default function App() {
     return idx >= 0 ? idx : 2;
   }, [targetResTier]);
 
-  const resizeDirectionLabel = useMemo(() => {
-    if (!resizeEnabled) return "1× Native Improve";
-    if (
-      metadata &&
-      cliPreview.outputWidth !== null &&
-      cliPreview.outputHeight !== null
-    ) {
-      const srcPx = metadata.width * metadata.height;
-      const outPx = cliPreview.outputWidth * cliPreview.outputHeight;
-      if (outPx > srcPx) {
-        return `Upscale → ${cliPreview.outputWidth}×${cliPreview.outputHeight}`;
-      }
-      if (outPx < srcPx) {
-        return `Downscale → ${cliPreview.outputWidth}×${cliPreview.outputHeight}`;
-      }
-      return `1× Match (${cliPreview.outputWidth}×${cliPreview.outputHeight})`;
-    }
-    return `Target ${targetResTier}p`;
-  }, [resizeEnabled, metadata, cliPreview.outputWidth, cliPreview.outputHeight, targetResTier]);
-
-  const maxPreviewSeek = useMemo(() => {
-    if (!metadata) return 0;
-    return Math.max(0, Math.floor((metadata.durationSecs - previewDuration) * 10) / 10);
-  }, [metadata, previewDuration]);
+  const projectedEtaText = useMemo(() => {
+    if (!projectedKpis) return "";
+    return projectedKpis.estimatedEtaSecs < 60
+      ? `~${projectedKpis.estimatedEtaSecs.toFixed(1)}s`
+      : `~${formatDuration(projectedKpis.estimatedEtaSecs)}`;
+  }, [projectedKpis]);
 
   const isBusy = activeJob !== null;
   const canStartEncode =
@@ -908,7 +976,7 @@ export default function App() {
 
       {/* Main Single-Screen Dashboard Grid */}
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-5 py-4 flex flex-col gap-4">
-        {/* Sidecar warning callout if running dev build before dropping binaries */}
+        {/* Sidecar warning callout */}
         {sidecarStatus && (!sidecarStatus.nvenccReady || !sidecarStatus.ffprobeReady) && (
           <div
             className={`rounded-xl border px-4 py-2.5 flex items-start gap-3 text-xs ${
@@ -1171,21 +1239,64 @@ export default function App() {
 
             {/* 2. GPU VRAM Enhancement Checkboxes (NVEncC v9.43+) */}
             <section className="rounded-2xl border theme-panel p-4 flex flex-col gap-3 shadow-xs">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div className="flex items-center gap-2">
                   <Sparkles className="w-4 h-4 theme-accent-icon" />
                   <h2 className="text-xs font-semibold uppercase tracking-wider theme-text-secondary">
                     RTX Hardware VPP Enhancements
                   </h2>
-                  <InfoTip text="Every filter below runs 100% inside NVIDIA GPU VRAM—no slow CPU frame copying. Hover any (?) icon for plain-English guidance on when to turn an option ON or OFF." />
+                  <InfoTip text="Rule of thumb: Less is more! Start with one Quick Recipe below (or just RTX VSR + --qvbr 32–38), run a 5s Preview, and only add Denoise or Sharpen if the preview still needs it." />
                 </div>
                 <span className="text-[11px] theme-text-muted font-mono">
                   10-Bit AV1 · --preset p7
                 </span>
               </div>
 
+              {/* 1-Click Plain-English Quick Recipes */}
+              <div className="flex items-center gap-1.5 flex-wrap pb-1 border-b border-[var(--border-subtle)]">
+                <span className="text-[10px] uppercase tracking-wider theme-text-muted mr-1">
+                  Quick Recipes:
+                </span>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => applyRecipe("clean_1x")}
+                  title="Sets: VSR Quality 4 + 1x Original Size + Subtle Grain (8) + QVBR 36. Great for cleaning blocky 720p/1080p web clips."
+                  className="px-2 py-1 rounded-md text-[11px] border theme-control cursor-pointer"
+                >
+                  Clean 1× Web Clip
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => applyRecipe("rescue_lowres")}
+                  title="Sets: VSR Streaming Ultra (0.80) + 1440p Upscale + CAS Sharpen + Natural Grain (14) + QVBR 36. Built for crushed 480p/520p videos."
+                  className="px-2 py-1 rounded-md text-[11px] border theme-control cursor-pointer"
+                >
+                  Rescue 520p &rarr; 1440p
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => applyRecipe("smooth_stutter")}
+                  title="Sets: Remove Duplicate Frames + 2x OFA Motion Smoothing + VSR Quality 4 + QVBR 38. Fixes lagging streams."
+                  className="px-2 py-1 rounded-md text-[11px] border theme-control cursor-pointer"
+                >
+                  Fix Stutter + 2× Smooth
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => applyRecipe("tame_over_ai")}
+                  title="Sets: VSR Quality 4 + Downscale to 1080p + Organic Grain (16) + Crisp QVBR 32 (Denoise & Sharpen OFF). Tames plastic over-AI-upscaled videos."
+                  className="px-2 py-1 rounded-md text-[11px] border theme-control cursor-pointer"
+                >
+                  Tame Waxy Over-AI Video
+                </button>
+              </div>
+
               <div className="flex flex-col gap-2.5">
-                {/* Enhancement 1: RTX VSR Artifact Cleanup */}
+                {/* Enhancement 1: RTX VSR Artifact Cleanup (Separate Row 1) */}
                 <div
                   className={`rounded-xl border p-3 transition-colors ${
                     vsrEnabled ? "theme-accent-box" : "theme-inset"
@@ -1208,9 +1319,9 @@ export default function App() {
                           RTX VSR Artifact Cleanup
                         </span>
                         <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border theme-accent-pill">
-                          {resizeDirectionLabel}
+                          {vsrMode === "quality4" ? "Quality 4" : `Mode 23 Ultra (${vsrStrength.toFixed(2)})`}
                         </span>
-                        <InfoTip text="Use this if your video has blocky compression squares, fuzzy outlines, or web-streaming artifacts. Works at 1× original resolution, when upscaling, and even when supersample-downscaling." />
+                        <InfoTip text="Cleans blocky MP4 compression squares and mosquito ringing. Works in tandem with the Upscale slider below! Pairing Tip: Usually leave Temporal Denoise OFF when VSR is ON—if details still look soft, lower --qvbr toward 28–34 instead." />
                       </div>
                       <p className="text-[11px] theme-text-secondary mt-0.5">
                         NVIDIA Tensor-Core blockiness &amp; ringing cleanup (<code className="font-mono">--vpp-resize algo=ngx-vsr</code>).
@@ -1250,8 +1361,8 @@ export default function App() {
                         <InfoTip
                           text={
                             vsrMode === "quality4"
-                              ? "Quality 4: Use this as your everyday choice for 720p/1080p videos and YouTube downloads. Cleans artifacts naturally without making faces look artificial."
-                              : "VFX 1.3 Streaming Ultra (Mode 23): Use this on heavily destroyed, super-blocky 480p/520p streams. If skin looks too smooth/plastic, dial vsr-strength down to 0.65–0.80."
+                              ? "Quality 4: Best everyday cleaner for 720p/1080p clips and YouTube rips. Pair with --qvbr 32–38 for natural detail."
+                              : "Streaming Ultra (Mode 23): Heavy-duty cleaner for destroyed 480p/520p streams. Dial vsr-strength to 0.65–0.80 + turn ON Organic Grain below so faces never look plastic."
                           }
                         />
                       </div>
@@ -1277,7 +1388,7 @@ export default function App() {
                   )}
                 </div>
 
-                {/* Enhancement 2: Upscale / Resize Checkbox + 4-Stop Slider (Hidden when unchecked) */}
+                {/* Enhancement 2: Upscale / Resize Checkbox + 4-Stop Slider (Separate Row 2) */}
                 <div
                   className={`rounded-xl border p-3 transition-colors ${
                     resizeEnabled ? "theme-accent-box" : "theme-inset"
@@ -1301,13 +1412,17 @@ export default function App() {
                           Upscale: 1× Native Improve and Passthrough by Default
                         </span>
                         <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border theme-accent-pill">
-                          {resizeEnabled ? `${targetResTier}p` : "1× Native"}
+                          {resizeEnabled
+                            ? cliPreview.outputWidth && cliPreview.outputHeight
+                              ? `${cliPreview.outputWidth}×${cliPreview.outputHeight}`
+                              : `${targetResTier}p`
+                            : "1× Native"}
                         </span>
-                        <InfoTip text="Leave UNCHECKED to keep your video's exact original size while cleaning artifacts. Check this box to reveal the resolution slider (supports upscaling 520p/720p to 1080p/1440p/4K, OR shrinking bloated 1440p/1080p clips down for phones with zero black bars)." />
+                        <InfoTip text="Works directly in tandem with RTX VSR Artifact Cleanup above! Leave unchecked to keep exact 1× original dimensions. Check to upscale low-res clips (e.g. 520p → 1440p) OR shrink bloated 1440p clips to 1080p/720p for phones—with zero black bars on cropped videos." />
                       </div>
                       {!resizeEnabled && (
                         <p className="text-[11px] theme-text-secondary mt-0.5">
-                          Pure 1× native cleanup &amp; passthrough at original dimensions—no resizing or black bars added.
+                          Pure 1× native cleanup &amp; passthrough at original dimensions—works in tandem with Artifact Cleanup above.
                         </p>
                       )}
                     </div>
@@ -1370,9 +1485,9 @@ export default function App() {
                   onChange={setMpdecimateEnabled}
                   icon={<Scissors className="w-3.5 h-3.5 theme-accent-icon" />}
                   title="Remove Buffering / Duplicate Frames"
-                  badge="--vpp-mpdecimate"
-                  tooltip="Use this ONLY if your clip came from a lagging stream or screen recording with frozen 'buffering' pauses or repeated frames. Leave OFF on normal smooth movies."
-                  description="Drops frozen duplicate stream-buffering holds strictly prior to frame interpolation."
+                  badge={cliPreview.twoStageDedup ? "Auto Stage 1 Dedup" : "--vpp-mpdecimate"}
+                  tooltip="Use ONLY on recorded streams/captures with frozen 'buffering' holds. Can be combined freely with BOTH 2× Motion Smoothing engines below (automatically runs a fast deduplication stage first when paired with VFX AI FrameGen)."
+                  description="Drops frozen duplicate stream-buffering holds prior to motion smoothing."
                 />
 
                 {/* Enhancement 4: 2x Hardware Optical-Flow Frame Rate */}
@@ -1401,9 +1516,11 @@ export default function App() {
                         <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border theme-accent-pill">
                           {frameGenBackend === "ofa_fruc"
                             ? "--vpp-fruc double"
-                            : "--vpp-nvvfx-framegen"}
+                            : cliPreview.twoStageDedup
+                              ? "Auto 2-Stage + VFX AI"
+                              : "--vpp-nvvfx-framegen"}
                         </span>
-                        <InfoTip text="Unlike basic 'frame doubling' (which just copies every frame twice and still looks choppy), both engines below track pixel motion to synthesize brand-new in-between frames for fluid 48/60 fps motion." />
+                        <InfoTip text="Generates brand-new in-between motion frames (not simple frame-copying!) to turn 24/30 fps into fluid 48/60 fps. When combined with Remove Buffering + VFX AI, the app automatically removes duplicates first and smooths motion second in one workflow." />
                       </div>
                       <p className="text-[11px] theme-text-secondary mt-0.5">
                         Synthesizes true intermediate motion frames inside GPU VRAM.
@@ -1443,8 +1560,8 @@ export default function App() {
                       <InfoTip
                         text={
                           frameGenBackend === "ofa_fruc"
-                            ? "OFA ASIC (--vpp-fruc double): Best default! Uses dedicated RTX Optical Flow silicon—super fast (150–300+ fps) and very reliable on panning shots."
-                            : "VFX AI FrameGen (--vpp-nvvfx-framegen): Uses RTX 40-series neural Frame Generation + automatic scene-cut detection. Slower, but reduces warping across sudden camera cuts."
+                            ? "OFA ASIC (--vpp-fruc double): Best default! Runs in a single ultra-fast GPU pass even when Remove Buffering is checked."
+                            : "VFX AI FrameGen (--vpp-nvvfx-framegen): Neural RTX 40-series interpolation with scene-cut protection. Automatically chains after duplicate-frame removal if both are checked."
                         }
                       />
                     </div>
@@ -1459,7 +1576,7 @@ export default function App() {
                   icon={<Sliders className="w-3.5 h-3.5 theme-accent-icon" />}
                   title="Temporal Denoise / Degrain"
                   badge="--vpp-degrain"
-                  tooltip="Use this ONLY if the source video has ugly low-light camera static, VHS snow, or heavy crawling noise. Leave OFF on clean clips so fine skin/hair detail isn't softened."
+                  tooltip="Pairing Tip: Do NOT combine this with RTX VSR Streaming Ultra unless your clip has heavy static/VHS snow—stacking both will make faces look waxy! If a normal video looks blocky or soft, leave this OFF and slide --qvbr down to 28–34 instead."
                   description="Motion-compensated CUDA temporal noise reduction across adjacent frames."
                 />
 
@@ -1489,7 +1606,7 @@ export default function App() {
                         <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border theme-accent-pill">
                           {sharpenFilter === "cas" ? "--vpp-cas" : "--vpp-detailsharpen"}
                         </span>
-                        <InfoTip text="Use this when upscaling or cleaning soft footage to bring back crispness without ugly white halo rings." />
+                        <InfoTip text="Great after upscaling 520p/720p to 1440p. Leave OFF if fixing a video that someone already over-sharpened with AI!" />
                       </div>
                       <p className="text-[11px] theme-text-secondary mt-0.5">
                         Restores crisp edges or fine micro-textures after VSR cleanup/upscaling.
@@ -1529,8 +1646,8 @@ export default function App() {
                       <InfoTip
                         text={
                           sharpenFilter === "cas"
-                            ? "CAS (--vpp-cas): Best general sharpener—sharpens blurry areas while leaving already-sharp edges untouched."
-                            : "Detail Sharpen (--vpp-detailsharpen): Boosts fine surface textures (skin pores, fabric, foliage) without thickening outlines."
+                            ? "CAS (--vpp-cas): Best general sharpener—sharpens soft areas without adding white halo outlines."
+                            : "Detail Sharpen (--vpp-detailsharpen): Enhances fine textures (pores, fabric, foliage) without thickening dark lines."
                         }
                       />
                     </div>
@@ -1563,7 +1680,7 @@ export default function App() {
                         <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border theme-accent-pill">
                           dither={grainDitherStrength},rand_each_frame + --aq
                         </span>
-                        <InfoTip text="AV1 and AI upscalers often strip fine grain, making skin look 'plush/waxy' and dark rooms show color rings. This adds subtle animated per-frame grain in 16-bit VRAM + enables Spatial AQ so the output looks natural." />
+                        <InfoTip text="Essential when rescuing over-AI-upscaled videos or encoding AV1 at higher QVBR! Injects subtle animated per-frame grain in 16-bit VRAM + Spatial AQ so skin and dark walls look natural instead of plastic." />
                       </div>
                       <p className="text-[11px] theme-text-secondary mt-0.5">
                         Injects animated per-frame CUDA dither (<code className="font-mono">--vpp-deband</code>) + Spatial AQ to cure plastic AV1 smoothing.
@@ -1616,7 +1733,7 @@ export default function App() {
             </section>
           </div>
 
-          {/* Right Column (5 cols): Rate Control, Before/After Preview, KPI Summary & Live Telemetry */}
+          {/* Right Column (5 cols): Rate Control, Before/After Preview + Live Thumbnail, KPI Summary & Hardware Telemetry */}
           <div className="lg:col-span-5 flex flex-col gap-4">
             {/* 3. Rate Control & Size Prediction Engine */}
             <section className="rounded-2xl border theme-panel p-4 flex flex-col gap-3.5 shadow-xs">
@@ -1626,7 +1743,7 @@ export default function App() {
                   <h2 className="text-xs font-semibold uppercase tracking-wider theme-text-secondary">
                     Rate Control &amp; Size Engine
                   </h2>
-                  <InfoTip text="Choose Mode B (--qvbr) when you want consistent visual quality across the whole video and want to preview estimated MB first. Choose Mode A when you must hit an exact MB file-size limit." />
+                  <InfoTip text="Mode B (--qvbr) adjusts quality directly—lower number = crisper & bigger file. Mode A hits an exact MB size cap using two full passes." />
                 </div>
               </div>
 
@@ -1666,10 +1783,10 @@ export default function App() {
                         <span className="text-xs font-semibold theme-text-primary">
                           Constant Quality Target (--qvbr)
                         </span>
-                        <InfoTip text="Lower number = higher visual detail & larger file. Use 24–30 for pristine archival masters, 36–42 for everyday crispness, or 46–50 for ultra-compact space saving." />
+                        <InfoTip text="Pairing Tip: If your preview looks soft or smudged, slide --qvbr DOWN to 28–34 BEFORE turning on extra Denoise/Sharpen filters! 48 is ultra-compact; 32–38 is crisp everyday sweet spot." />
                       </div>
                       <p className="text-[11px] theme-text-secondary">
-                        Lower = higher bitrate/detail · Default 48 for compact 10-bit AV1
+                        Lower = higher detail &amp; bitrate · 28–38 crisp · 48 compact
                       </p>
                     </div>
                     <input
@@ -1696,13 +1813,13 @@ export default function App() {
                   />
 
                   <div className="flex justify-between text-[10px] font-mono theme-text-muted">
-                    <span>24 (Archival Crisp)</span>
-                    <span>38 (Balanced)</span>
+                    <span>28 (High Detail)</span>
+                    <span>36 (Balanced Sweet Spot)</span>
                     <span>48 (Compact Default)</span>
                   </div>
 
-                  {/* Instant 5-Second Hardware Sample Estimator */}
-                  <div className="pt-2.5 border-t border-[var(--border-subtle)] flex flex-col gap-2.5">
+                  {/* Quick Estimate Action (Populates Unified KPIs in Hardware Telemetry below) */}
+                  <div className="pt-2 border-t border-[var(--border-subtle)]">
                     <button
                       type="button"
                       disabled={!metadata || isBusy || isProbing}
@@ -1712,58 +1829,15 @@ export default function App() {
                       {activeJob === "estimate" ? (
                         <>
                           <Loader2 className="w-4 h-4 theme-accent-icon animate-spin" />
-                          Sampling 120 Mid-Clip Frames on GPU...
+                          Estimating Size, Bitrate &amp; ETA...
                         </>
                       ) : (
                         <>
                           <Gauge className="w-4 h-4 theme-accent-icon" />
-                          Estimate Output Size (5s Mid-Clip Sample)
+                          Estimate Output Size, Kbps &amp; ETA
                         </>
                       )}
                     </button>
-
-                    {estimateResult && (
-                      <div className="rounded-xl border theme-accent-box p-3 flex flex-col gap-1.5">
-                        <div className="flex items-baseline justify-between gap-2">
-                          <span className="text-[11px] uppercase tracking-wider theme-accent-text font-semibold">
-                            Predicted Full Output
-                          </span>
-                          <span className="text-lg font-mono font-bold theme-accent-text">
-                            {formatMb(estimateResult.projectedTotalMb)}
-                          </span>
-                        </div>
-                        <div className="flex flex-wrap items-center justify-between text-[11px] theme-text-secondary font-mono gap-1">
-                          <span>
-                            Video: {estimateResult.projectedVideoMb.toFixed(2)} MB (~
-                            {estimateResult.estimatedVideoKbps.toFixed(0)} kbps)
-                          </span>
-                          <span>Audio Copy: {estimateResult.projectedAudioMb.toFixed(2)} MB</span>
-                        </div>
-                        {metadata && metadata.fileSizeMb > 0 && (
-                          <div className="flex items-center justify-between pt-1.5 border-t border-[var(--accent-border)] text-[11px]">
-                            <span className="theme-text-secondary">
-                              {Math.round(
-                                (estimateResult.projectedTotalMb / metadata.fileSizeMb) * 100,
-                              )}
-                              % of original ({metadata.fileSizeMb.toFixed(2)} MB)
-                            </span>
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => {
-                                setTargetSizeMb(
-                                  Math.max(1, Math.round(estimateResult.projectedTotalMb * 10) / 10),
-                                );
-                                setRateMode("target_size");
-                              }}
-                              className="theme-accent-text hover:opacity-80 underline font-medium cursor-pointer"
-                            >
-                              Lock as 2-Pass Target &rarr;
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    )}
                   </div>
                 </div>
               ) : (
@@ -1795,7 +1869,6 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Quick Target Presets */}
                   <div className="flex items-center gap-1.5 flex-wrap">
                     {[10, 25, 50, 100, 250].map((preset) => (
                       <button
@@ -1826,7 +1899,6 @@ export default function App() {
                     )}
                   </div>
 
-                  {/* Computed Bitrate Budget Card */}
                   <div className="rounded-xl border theme-panel p-3 flex flex-col gap-1.5 text-xs">
                     {cliPreview.validationError ? (
                       <p
@@ -1863,7 +1935,7 @@ export default function App() {
               )}
             </section>
 
-            {/* 4. Interactive 5s / 10s Before / After Preview Card */}
+            {/* 4. Interactive 5s / 10s Before / After Preview Card with Live Scene Thumbnail */}
             <section className="rounded-2xl border theme-panel p-4 flex flex-col gap-3 shadow-xs">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
@@ -1871,7 +1943,7 @@ export default function App() {
                   <h2 className="text-xs font-semibold uppercase tracking-wider theme-text-secondary">
                     Before / After Wipe Preview
                   </h2>
-                  <InfoTip text="Renders a 5s or 10s test slice using your exact settings so you can drag a Before/After wipe bar across faces and scrub frame-by-frame BEFORE waiting on a full encode." />
+                  <InfoTip text="Slide to any scene (live thumbnail updates as you drag!), pick 5s or 10s, and preview Before vs. After. Even if you slide to the very end, it smartly previews the last 5–10 seconds without error." />
                 </div>
 
                 <div className="inline-flex rounded-lg theme-inset p-0.5 border">
@@ -1893,22 +1965,66 @@ export default function App() {
                 </div>
               </div>
 
-              {metadata && metadata.durationSecs > previewDuration && (
-                <div className="flex items-center gap-2.5 text-[11px]">
-                  <span className="theme-text-secondary shrink-0">Scene @</span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={maxPreviewSeek}
-                    step={0.5}
-                    disabled={isBusy}
-                    value={Math.min(maxPreviewSeek, previewSeekSecs)}
-                    onChange={(e) => setPreviewSeekSecs(Number(e.target.value))}
-                    className="flex-1 cursor-pointer"
-                  />
-                  <span className="font-mono theme-accent-text shrink-0 min-w-[46px] text-right">
-                    {formatDuration(previewSeekSecs)}
-                  </span>
+              {metadata && (
+                <div className="flex items-center gap-3 theme-inset border rounded-xl p-2.5">
+                  {/* Live Scene Thumbnail Scrubber Frame */}
+                  <div className="w-28 aspect-video rounded-lg bg-black overflow-hidden border border-zinc-800 shrink-0 relative flex items-center justify-center">
+                    {metadata.previewStreamUrl && !thumbVideoError ? (
+                      <video
+                        ref={thumbVideoRef}
+                        src={metadata.previewStreamUrl}
+                        muted
+                        playsInline
+                        preload="metadata"
+                        onLoadedMetadata={(e) => {
+                          try {
+                            e.currentTarget.currentTime = effectivePreviewWindow.start;
+                          } catch {
+                            // Ignore
+                          }
+                        }}
+                        onError={() => setThumbVideoError(true)}
+                        className="w-full h-full object-contain"
+                      />
+                    ) : (
+                      <span className="text-[10px] font-mono text-zinc-400">
+                        {formatDuration(effectivePreviewWindow.start)}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Scene Position Slider + Smart Clamped Window Readout */}
+                  <div className="flex-1 min-w-0 flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between text-[11px] font-mono">
+                      <span className="theme-text-secondary">Scene Window:</span>
+                      <span className="theme-accent-text font-semibold">
+                        {formatDuration(effectivePreviewWindow.start)} &rarr;{" "}
+                        {formatDuration(effectivePreviewWindow.end)}
+                        {effectivePreviewWindow.clampedAtEnd ? ` (Last ${effectivePreviewWindow.len.toFixed(0)}s)` : ""}
+                      </span>
+                    </div>
+
+                    <input
+                      type="range"
+                      min={0}
+                      max={Math.max(0.1, metadata.durationSecs)}
+                      step={0.1}
+                      disabled={isBusy || metadata.durationSecs <= previewDuration}
+                      value={Math.min(metadata.durationSecs, previewSeekSecs)}
+                      onChange={(e) => setPreviewSeekSecs(Number(e.target.value))}
+                      className="w-full cursor-pointer"
+                    />
+
+                    <div className="flex justify-between text-[10px] font-mono theme-text-muted">
+                      <span>00:00</span>
+                      <span>
+                        {metadata.durationSecs <= previewDuration
+                          ? "Full Clip Selected"
+                          : "Drag to scrub thumbnail"}
+                      </span>
+                      <span>{formatDuration(metadata.durationSecs)}</span>
+                    </div>
+                  </div>
                 </div>
               )}
 
@@ -1922,7 +2038,7 @@ export default function App() {
                   {activeJob === "preview" ? (
                     <>
                       <Loader2 className="w-4 h-4 theme-accent-icon animate-spin" />
-                      Rendering {previewDuration}s Before/After Slice...
+                      Rendering {previewDuration}s Before/After...
                     </>
                   ) : (
                     <>
@@ -2037,26 +2153,83 @@ export default function App() {
               </section>
             )}
 
-            {/* 6. Live GPU Telemetry & Start / Cancel Controls */}
+            {/* 6. Live GPU Telemetry, Projected Full-Render KPIs & Start / Cancel Controls */}
             <section className="rounded-2xl border theme-panel p-4 flex flex-col gap-3.5 flex-1 justify-between shadow-xs">
               <div className="flex flex-col gap-3">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Activity className="w-4 h-4 theme-accent-icon" />
                     <h2 className="text-xs font-semibold uppercase tracking-wider theme-text-secondary">
                       Hardware Telemetry &amp; Execution
                     </h2>
                   </div>
-                  <span className="text-[11px] font-mono theme-text-muted">
-                    {activeJob === "encode"
-                      ? "ENCODING ON NVENC"
-                      : activeJob === "preview"
-                        ? "RENDERING PREVIEW"
-                        : activeJob === "estimate"
-                          ? "SAMPLING MIDPOINT"
-                          : "IDLE · READY"}
+                  <span className="text-[11px] font-mono theme-text-muted truncate">
+                    {progress?.stageLabel
+                      ? progress.stageLabel
+                      : activeJob === "encode"
+                        ? "ENCODING ON NVENC"
+                        : activeJob === "preview"
+                          ? "RENDERING PREVIEW"
+                          : activeJob === "estimate"
+                            ? "ESTIMATING KPIs"
+                            : "IDLE · READY"}
                   </span>
                 </div>
+
+                {/* Projected Full-Render KPIs (Persisted after Preview or Estimate Size) */}
+                {projectedKpis && (
+                  <div className="rounded-xl border theme-accent-box p-3 flex flex-col gap-2">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-bold uppercase tracking-wider theme-accent-text">
+                        Projected Full-Render KPIs
+                      </span>
+                      {rateMode === "qvbr" && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => {
+                            setTargetSizeMb(
+                              Math.max(1, Math.round(projectedKpis.projectedTotalMb * 10) / 10),
+                            );
+                            setRateMode("target_size");
+                          }}
+                          className="text-[11px] font-medium theme-accent-text underline hover:opacity-80 cursor-pointer"
+                        >
+                          Lock as 2-Pass Target &rarr;
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2">
+                      <div className="rounded-lg theme-panel border px-2.5 py-1.5">
+                        <span className="text-[10px] uppercase theme-text-muted block">
+                          Est. Total Size
+                        </span>
+                        <span className="text-xs font-mono font-bold theme-accent-text block">
+                          {formatMb(projectedKpis.projectedTotalMb)}
+                        </span>
+                      </div>
+
+                      <div className="rounded-lg theme-panel border px-2.5 py-1.5">
+                        <span className="text-[10px] uppercase theme-text-muted block">
+                          Avg Bitrate
+                        </span>
+                        <span className="text-xs font-mono font-bold theme-accent-text block">
+                          {projectedKpis.avgVideoKbps.toFixed(0)} kbps
+                        </span>
+                      </div>
+
+                      <div className="rounded-lg theme-panel border px-2.5 py-1.5">
+                        <span className="text-[10px] uppercase theme-text-muted block">
+                          Est. Full ETA
+                        </span>
+                        <span className="text-xs font-mono font-bold theme-accent-text block">
+                          {projectedEtaText}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 {/* Progress Bar */}
                 <div className="theme-inset rounded-xl p-3.5 border flex flex-col gap-2.5">
@@ -2188,7 +2361,7 @@ export default function App() {
               <Terminal className="w-4 h-4 theme-accent-icon" />
               <span>Exact NVEncC64 CLI Command Preview</span>
               <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border theme-control normal-case">
-                {cliPreview.args.length} args
+                {cliPreview.twoStageDedup ? "2-Stage Chain" : `${cliPreview.args.length} args`}
               </span>
               {cliExpanded ? (
                 <ChevronUp className="w-3.5 h-3.5 theme-text-muted" />
@@ -2242,7 +2415,7 @@ function InfoTip({ text }: { text: string }) {
       />
       <span
         style={{ backgroundColor: "var(--bg-app)", borderColor: "var(--border-strong)" }}
-        className="pointer-events-none invisible opacity-0 group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100 transition-opacity duration-150 absolute bottom-full left-1/2 -translate-x-1/2 mb-2 w-64 rounded-xl border shadow-2xl px-3 py-2 text-[11px] font-normal normal-case leading-relaxed theme-text-primary z-50"
+        className="pointer-events-none invisible opacity-0 group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100 transition-opacity duration-150 absolute bottom-full left-1/2 -translate-x-1/2 mb-2 w-72 rounded-xl border shadow-2xl px-3 py-2 text-[11px] font-normal normal-case leading-relaxed theme-text-primary z-50"
       >
         {text}
       </span>

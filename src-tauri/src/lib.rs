@@ -1,9 +1,11 @@
 pub mod cli_builder;
 pub mod commands;
 pub mod models;
+pub mod streamer;
 pub mod telemetry;
 
 use commands::{PreviewStore, ProcessManager};
+use streamer::LocalMediaServer;
 use tauri::{Manager, WindowEvent};
 
 pub fn run() {
@@ -13,6 +15,11 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let media_server = LocalMediaServer::start_background();
+            app.manage(media_server);
+            Ok(())
+        })
         .manage(process_manager)
         .manage(preview_store)
         .on_window_event(|window, event| {
