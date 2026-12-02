@@ -11,9 +11,11 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Columns2,
   Copy,
   Cpu,
   ExternalLink,
+  Eye,
   FileVideo,
   Film,
   FolderInput,
@@ -37,6 +39,7 @@ import {
   Wand2,
   Zap,
 } from "lucide-react";
+import PreviewModal from "./components/PreviewModal";
 import {
   deriveDefaultOutputPath,
   extractOutputExtension,
@@ -59,7 +62,9 @@ import type {
   EncodeProgressEvent,
   FrameGenBackend,
   JobKind,
+  PreviewRenderResult,
   RateControlMode,
+  ResTier,
   SharpenFilter,
   SidecarStatus,
   SizeEstimateResult,
@@ -68,6 +73,13 @@ import type {
 } from "./types";
 
 const KILOBITS_PER_MIB = 8_388.608;
+
+const RES_TIERS: { tier: ResTier; label: string; sub: string }[] = [
+  { tier: 720, label: "720p", sub: "HD / Phone" },
+  { tier: 1080, label: "1080p", sub: "Full HD" },
+  { tier: 1440, label: "1440p", sub: "QHD Default" },
+  { tier: 2160, label: "2160p", sub: "4K UHD" },
+];
 
 const GRAIN_PRESETS: { label: string; value: number; hint: string }[] = [
   { label: "Subtle (8)", value: 8, hint: "Stops dark-scene color banding with nearly invisible dither." },
@@ -106,7 +118,6 @@ export default function App() {
   };
 
   // Media intake, output folder & metadata state
-  // (Kept strictly in session memory so private folder/video paths are never written to disk)
   const [metadata, setMetadata] = useState<VideoMetadata | null>(null);
   const [inputPath, setInputPath] = useState<string>("");
   const [customOutputFolder, setCustomOutputFolder] = useState<string>("");
@@ -118,7 +129,11 @@ export default function App() {
   const [vsrEnabled, setVsrEnabled] = useState<boolean>(true);
   const [vsrMode, setVsrMode] = useState<VsrMode>("quality4");
   const [vsrStrength, setVsrStrength] = useState<number>(0.85);
-  const [upscale1440p, setUpscale1440p] = useState<boolean>(false);
+
+  // Resolution control: Unchecked = 1x Native Improve & Passthrough by default; Checked = 4-stop slider (defaults to 1440p)
+  const [resizeEnabled, setResizeEnabled] = useState<boolean>(false);
+  const [targetResTier, setTargetResTier] = useState<ResTier>(1440);
+
   const [mpdecimateEnabled, setMpdecimateEnabled] = useState<boolean>(false);
   const [frameDoublingEnabled, setFrameDoublingEnabled] = useState<boolean>(false);
   const [frameGenBackend, setFrameGenBackend] = useState<FrameGenBackend>("ofa_fruc");
@@ -136,11 +151,21 @@ export default function App() {
   const [qvbrQuality, setQvbrQuality] = useState<number>(48);
   const [estimateResult, setEstimateResult] = useState<SizeEstimateResult | null>(null);
 
+  // Before / After 5-10s Interactive Preview state
+  const [previewDuration, setPreviewDuration] = useState<5 | 10>(5);
+  const [previewSeekSecs, setPreviewSeekSecs] = useState<number>(0);
+  const [previewInfo, setPreviewInfo] = useState<PreviewRenderResult | null>(null);
+  const [previewBeforeUrl, setPreviewBeforeUrl] = useState<string | null>(null);
+  const [previewAfterUrl, setPreviewAfterUrl] = useState<string | null>(null);
+  const [previewModalOpen, setPreviewModalOpen] = useState<boolean>(false);
+
   // CLI preview & UI collapsible drawers
   const [cliPreview, setCliPreview] = useState<CliPreviewResponse>({
     args: [],
     commandLine: "",
     computedVideoKbps: null,
+    outputWidth: null,
+    outputHeight: null,
     validationError: null,
   });
   const [cliExpanded, setCliExpanded] = useState<boolean>(true);
@@ -162,6 +187,24 @@ export default function App() {
   const themeDropdownRef = useRef<HTMLDivElement | null>(null);
   const customOutputFolderRef = useRef<string>("");
   customOutputFolderRef.current = customOutputFolder;
+
+  const revokePreviewBlobs = useCallback(() => {
+    setPreviewBeforeUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+    setPreviewAfterUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+    setPreviewInfo(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      revokePreviewBlobs();
+    };
+  }, [revokePreviewBlobs]);
 
   // Close theme menu on outside click
   useEffect(() => {
@@ -195,7 +238,8 @@ export default function App() {
       vsrEnabled,
       vsrMode,
       vsrStrength,
-      upscale1440p,
+      resizeEnabled,
+      targetResTier,
       mpdecimateEnabled,
       frameDoublingEnabled,
       frameGenBackend,
@@ -215,7 +259,8 @@ export default function App() {
       vsrEnabled,
       vsrMode,
       vsrStrength,
-      upscale1440p,
+      resizeEnabled,
+      targetResTier,
       mpdecimateEnabled,
       frameDoublingEnabled,
       frameGenBackend,
@@ -227,16 +272,20 @@ export default function App() {
     ],
   );
 
-  // Clear stale size estimate whenever filters, resolution, clip, or QVBR value change
+  // Clear stale size estimate & stale preview whenever filters, resolution, clip, or rate settings change
   useEffect(() => {
     setEstimateResult(null);
+    revokePreviewBlobs();
   }, [
     inputPath,
+    rateMode,
+    targetSizeMb,
     qvbrQuality,
     vsrEnabled,
     vsrMode,
     vsrStrength,
-    upscale1440p,
+    resizeEnabled,
+    targetResTier,
     mpdecimateEnabled,
     frameDoublingEnabled,
     frameGenBackend,
@@ -245,6 +294,7 @@ export default function App() {
     sharpenFilter,
     organicGrainEnabled,
     grainDitherStrength,
+    revokePreviewBlobs,
   ]);
 
   const refreshSidecarStatus = useCallback(async () => {
@@ -271,6 +321,8 @@ export default function App() {
           commandLine:
             'NVEncC64.exe --avhw -i "<input.mp4>" --codec av1 --output-depth 10 --preset p7 --qvbr 48 --colormatrix auto --colorprim auto --transfer auto --colorrange auto --vpp-resize algo=ngx-vsr,vsr-quality=4 --audio-copy -o "<output_av1.mkv>"',
           computedVideoKbps: null,
+          outputWidth: null,
+          outputHeight: null,
           validationError: null,
         });
         return;
@@ -288,6 +340,8 @@ export default function App() {
             args: [],
             commandLine: "",
             computedVideoKbps: null,
+            outputWidth: null,
+            outputHeight: null,
             validationError: String(err),
           });
         }
@@ -325,6 +379,8 @@ export default function App() {
         filePath: clean,
       });
       setMetadata(info);
+      const mid = Math.max(0, Math.round((info.durationSecs / 2 - 2.5) * 10) / 10);
+      setPreviewSeekSecs(mid);
       if (info.fileSizeMb > 0) {
         const defaultTarget = Math.max(5, Math.round(info.fileSizeMb * 0.5 * 10) / 10);
         setTargetSizeMb(defaultTarget);
@@ -492,6 +548,15 @@ export default function App() {
     }
   };
 
+  const handleOpenPreviewExternal = async () => {
+    if (!isTauri()) return;
+    try {
+      await invoke("open_in_default_player");
+    } catch (err) {
+      setStatusBanner({ tone: "error", text: String(err) });
+    }
+  };
+
   const handleCopyCli = async () => {
     if (!cliPreview.commandLine) return;
     try {
@@ -500,6 +565,63 @@ export default function App() {
       setTimeout(() => setCopiedCli(false), 1800);
     } catch {
       // Clipboard fallback ignored
+    }
+  };
+
+  const handleRenderPreview = async () => {
+    if (!isTauri() || activeJob) return;
+    if (!inputPath || !metadata) {
+      setStatusBanner({
+        tone: "error",
+        text: "Drop or select a valid video clip before rendering a Before/After preview.",
+      });
+      return;
+    }
+    if (cliPreview.validationError) {
+      setStatusBanner({
+        tone: "error",
+        text: cliPreview.validationError,
+      });
+      return;
+    }
+
+    setStatusBanner(null);
+    setLogs([]);
+    setProgress(null);
+    setActiveJob("preview");
+
+    try {
+      const info = await invoke<PreviewRenderResult>("render_preview", {
+        config: encodeConfig,
+        seekSecs: previewSeekSecs,
+        durationSecs: previewDuration,
+      });
+
+      const [beforeBuf, afterBuf] = await Promise.all([
+        invoke<ArrayBuffer>("read_preview_video", { slot: "before" }),
+        invoke<ArrayBuffer>("read_preview_video", { slot: "after" }),
+      ]);
+
+      const bUrl = URL.createObjectURL(new Blob([beforeBuf], { type: "video/mp4" }));
+      const aUrl = URL.createObjectURL(new Blob([afterBuf], { type: "video/mp4" }));
+
+      setPreviewBeforeUrl((old) => {
+        if (old) URL.revokeObjectURL(old);
+        return bUrl;
+      });
+      setPreviewAfterUrl((old) => {
+        if (old) URL.revokeObjectURL(old);
+        return aUrl;
+      });
+      setPreviewInfo(info);
+      setPreviewModalOpen(true);
+    } catch (err) {
+      const msg = String(err);
+      if (!msg.toLowerCase().includes("cancelled")) {
+        setStatusBanner({ tone: "error", text: msg });
+      }
+    } finally {
+      setActiveJob(null);
     }
   };
 
@@ -597,6 +719,36 @@ export default function App() {
     return Math.abs(out - Math.round(out)) < 0.01 ? `${Math.round(out)} fps` : `${out.toFixed(3)} fps`;
   }, [metadata, frameDoublingEnabled]);
 
+  const resSliderIdx = useMemo(() => {
+    const idx = RES_TIERS.findIndex((t) => t.tier === targetResTier);
+    return idx >= 0 ? idx : 2;
+  }, [targetResTier]);
+
+  const resizeDirectionLabel = useMemo(() => {
+    if (!resizeEnabled) return "1× Native Improve";
+    if (
+      metadata &&
+      cliPreview.outputWidth !== null &&
+      cliPreview.outputHeight !== null
+    ) {
+      const srcPx = metadata.width * metadata.height;
+      const outPx = cliPreview.outputWidth * cliPreview.outputHeight;
+      if (outPx > srcPx) {
+        return `Upscale → ${cliPreview.outputWidth}×${cliPreview.outputHeight}`;
+      }
+      if (outPx < srcPx) {
+        return `Downscale → ${cliPreview.outputWidth}×${cliPreview.outputHeight}`;
+      }
+      return `1× Match (${cliPreview.outputWidth}×${cliPreview.outputHeight})`;
+    }
+    return `Target ${targetResTier}p`;
+  }, [resizeEnabled, metadata, cliPreview.outputWidth, cliPreview.outputHeight, targetResTier]);
+
+  const maxPreviewSeek = useMemo(() => {
+    if (!metadata) return 0;
+    return Math.max(0, Math.floor((metadata.durationSecs - previewDuration) * 10) / 10);
+  }, [metadata, previewDuration]);
+
   const isBusy = activeJob !== null;
   const canStartEncode =
     Boolean(inputPath.trim()) &&
@@ -609,6 +761,17 @@ export default function App() {
 
   return (
     <div className="min-h-screen theme-app flex flex-col relative">
+      {/* Interactive 5-10s Before / After Split Wipe Modal */}
+      {previewModalOpen && previewInfo && previewBeforeUrl && previewAfterUrl && (
+        <PreviewModal
+          info={previewInfo}
+          beforeUrl={previewBeforeUrl}
+          afterUrl={previewAfterUrl}
+          onClose={() => setPreviewModalOpen(false)}
+          onOpenExternal={() => void handleOpenPreviewExternal()}
+        />
+      )}
+
       {/* Full-window native OS Drag-and-Drop overlay */}
       {isDragging && (
         <div className="fixed inset-0 z-50 backdrop-blur-sm border-2 border-dashed theme-accent-box m-3 rounded-2xl flex flex-col items-center justify-center pointer-events-none">
@@ -805,7 +968,7 @@ export default function App() {
           </div>
         )}
 
-        {/* Top Row: Source Media + Enhancements | Rate Control + Telemetry + KPI Card */}
+        {/* Top Row: Source Media + Enhancements | Rate Control + Preview + Telemetry + KPI Card */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           {/* Left Column (7 cols): Source Intake + Output Folder + Enhancements */}
           <div className="lg:col-span-7 flex flex-col gap-4">
@@ -947,12 +1110,19 @@ export default function App() {
                   label="Resolution"
                   value={
                     metadata
-                      ? upscale1440p
-                        ? `${metadata.width}×${metadata.height} → 1440p`
+                      ? resizeEnabled && cliPreview.outputWidth && cliPreview.outputHeight
+                        ? `${metadata.width}×${metadata.height} → ${cliPreview.outputWidth}×${cliPreview.outputHeight}`
                         : `${metadata.width}×${metadata.height}`
                       : "—"
                   }
-                  sub={metadata?.pixelFormat ?? "Awaiting clip"}
+                  sub={
+                    metadata
+                      ? resizeEnabled
+                        ? "Aspect-locked · No black bars"
+                        : `${metadata.pixelFormat ?? "Native"} · 1× Passthrough`
+                      : "Awaiting clip"
+                  }
+                  highlightSub={resizeEnabled && Boolean(metadata)}
                 />
                 <SpecCard
                   label="Frame Rate"
@@ -1038,9 +1208,9 @@ export default function App() {
                           RTX VSR Artifact Cleanup
                         </span>
                         <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border theme-accent-pill">
-                          {upscale1440p ? "Upscaled 2560×1440" : "1× Native Passthrough"}
+                          {resizeDirectionLabel}
                         </span>
-                        <InfoTip text="Use this if your video has blocky compression squares, fuzzy outlines, or web-streaming artifacts. Works even at 1× original resolution without forcing an upscale." />
+                        <InfoTip text="Use this if your video has blocky compression squares, fuzzy outlines, or web-streaming artifacts. Works at 1× original resolution, when upscaling, and even when supersample-downscaling." />
                       </div>
                       <p className="text-[11px] theme-text-secondary mt-0.5">
                         NVIDIA Tensor-Core blockiness &amp; ringing cleanup (<code className="font-mono">--vpp-resize algo=ngx-vsr</code>).
@@ -1107,17 +1277,91 @@ export default function App() {
                   )}
                 </div>
 
-                {/* Enhancement 2: Upscale to 2560x1440 */}
-                <ToggleRow
-                  checked={upscale1440p}
-                  disabled={isBusy}
-                  onChange={setUpscale1440p}
-                  icon={<Layers className="w-3.5 h-3.5 theme-accent-icon" />}
-                  title="Upscale to 2560×1440 (QHD)"
-                  badge="--output-res 2560x1440"
-                  tooltip="Use this when starting from low-resolution 480p, 520p, 720p, or soft 1080p clips that you want crisp on a modern QHD/4K monitor. Preserves aspect ratio without stretching."
-                  description="Scales within 2560×1440 bounding box while strictly preserving source aspect ratio."
-                />
+                {/* Enhancement 2: Upscale / Resize Checkbox + 4-Stop Slider (Hidden when unchecked) */}
+                <div
+                  className={`rounded-xl border p-3 transition-colors ${
+                    resizeEnabled ? "theme-accent-box" : "theme-inset"
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5">
+                    <input
+                      type="checkbox"
+                      checked={resizeEnabled}
+                      disabled={isBusy}
+                      onChange={(e) => setResizeEnabled(e.target.checked)}
+                      className="mt-0.5 w-4 h-4 rounded cursor-pointer"
+                    />
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <Layers className="w-3.5 h-3.5 theme-accent-icon" />
+                        <span
+                          onClick={() => !isBusy && setResizeEnabled((v) => !v)}
+                          className="text-xs font-semibold theme-text-primary cursor-pointer"
+                        >
+                          Upscale: 1× Native Improve and Passthrough by Default
+                        </span>
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border theme-accent-pill">
+                          {resizeEnabled ? `${targetResTier}p` : "1× Native"}
+                        </span>
+                        <InfoTip text="Leave UNCHECKED to keep your video's exact original size while cleaning artifacts. Check this box to reveal the resolution slider (supports upscaling 520p/720p to 1080p/1440p/4K, OR shrinking bloated 1440p/1080p clips down for phones with zero black bars)." />
+                      </div>
+                      {!resizeEnabled && (
+                        <p className="text-[11px] theme-text-secondary mt-0.5">
+                          Pure 1× native cleanup &amp; passthrough at original dimensions—no resizing or black bars added.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  {resizeEnabled && (
+                    <div className="mt-3 pt-2.5 border-t border-[var(--border-subtle)] pl-6 flex flex-col gap-2">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="theme-text-secondary">
+                          Select Output Resolution Tier (aspect-locked, even pixels, zero black bars):
+                        </span>
+                        <span className="font-mono font-semibold theme-accent-text">
+                          {cliPreview.outputWidth && cliPreview.outputHeight
+                            ? `${cliPreview.outputWidth}×${cliPreview.outputHeight}`
+                            : `${targetResTier}p`}
+                        </span>
+                      </div>
+
+                      <input
+                        type="range"
+                        min={0}
+                        max={RES_TIERS.length - 1}
+                        step={1}
+                        disabled={isBusy}
+                        value={resSliderIdx}
+                        onChange={(e) => {
+                          const chosen = RES_TIERS[Number(e.target.value)];
+                          if (chosen) setTargetResTier(chosen.tier);
+                        }}
+                        className="w-full cursor-pointer"
+                      />
+
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {RES_TIERS.map((item) => {
+                          const active = item.tier === targetResTier;
+                          return (
+                            <button
+                              key={item.tier}
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => setTargetResTier(item.tier)}
+                              className={`py-1 px-2 rounded-lg border text-center transition-colors cursor-pointer ${
+                                active ? "theme-accent-pill font-semibold" : "theme-control"
+                              }`}
+                            >
+                              <span className="text-xs font-mono block">{item.label}</span>
+                              <span className="text-[10px] opacity-75 block">{item.sub}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
 
                 {/* Enhancement 3: Remove Buffering / Duplicate Frames */}
                 <ToggleRow
@@ -1207,7 +1451,7 @@ export default function App() {
                   )}
                 </div>
 
-                {/* Enhancement 5: Denoise / Degrain (Independent) */}
+                {/* Enhancement 5: Denoise / Degrain */}
                 <ToggleRow
                   checked={degrainEnabled}
                   disabled={isBusy}
@@ -1219,7 +1463,7 @@ export default function App() {
                   description="Motion-compensated CUDA temporal noise reduction across adjacent frames."
                 />
 
-                {/* Enhancement 6: Edge & Detail Sharpening (Independent) */}
+                {/* Enhancement 6: Edge & Detail Sharpening */}
                 <div
                   className={`rounded-xl border p-3 transition-colors ${
                     sharpenEnabled ? "theme-accent-box" : "theme-inset"
@@ -1293,7 +1537,7 @@ export default function App() {
                   )}
                 </div>
 
-                {/* Enhancement 7: Organic Film Grain & Anti-Banding (--vpp-deband dither + AQ) */}
+                {/* Enhancement 7: Organic Film Grain & Anti-Banding */}
                 <div
                   className={`rounded-xl border p-3 transition-colors ${
                     organicGrainEnabled ? "theme-accent-box" : "theme-inset"
@@ -1372,7 +1616,7 @@ export default function App() {
             </section>
           </div>
 
-          {/* Right Column (5 cols): Rate Control, KPI Summary Card & Live Telemetry */}
+          {/* Right Column (5 cols): Rate Control, Before/After Preview, KPI Summary & Live Telemetry */}
           <div className="lg:col-span-5 flex flex-col gap-4">
             {/* 3. Rate Control & Size Prediction Engine */}
             <section className="rounded-2xl border theme-panel p-4 flex flex-col gap-3.5 shadow-xs">
@@ -1498,11 +1742,9 @@ export default function App() {
                         {metadata && metadata.fileSizeMb > 0 && (
                           <div className="flex items-center justify-between pt-1.5 border-t border-[var(--accent-border)] text-[11px]">
                             <span className="theme-text-secondary">
-                              {
-                                Math.round(
-                                  (estimateResult.projectedTotalMb / metadata.fileSizeMb) * 100,
-                                )
-                              }
+                              {Math.round(
+                                (estimateResult.projectedTotalMb / metadata.fileSizeMb) * 100,
+                              )}
                               % of original ({metadata.fileSizeMb.toFixed(2)} MB)
                             </span>
                             <button
@@ -1621,7 +1863,89 @@ export default function App() {
               )}
             </section>
 
-            {/* 4. Post-Render Completion KPI Summary Card (Shown on Render Finish) */}
+            {/* 4. Interactive 5s / 10s Before / After Preview Card */}
+            <section className="rounded-2xl border theme-panel p-4 flex flex-col gap-3 shadow-xs">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Columns2 className="w-4 h-4 theme-accent-icon" />
+                  <h2 className="text-xs font-semibold uppercase tracking-wider theme-text-secondary">
+                    Before / After Wipe Preview
+                  </h2>
+                  <InfoTip text="Renders a 5s or 10s test slice using your exact settings so you can drag a Before/After wipe bar across faces and scrub frame-by-frame BEFORE waiting on a full encode." />
+                </div>
+
+                <div className="inline-flex rounded-lg theme-inset p-0.5 border">
+                  {([5, 10] as const).map((sec) => (
+                    <button
+                      key={sec}
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => setPreviewDuration(sec)}
+                      className={`px-2 py-0.5 rounded-md text-[11px] font-mono cursor-pointer ${
+                        previewDuration === sec
+                          ? "border theme-accent-pill font-semibold"
+                          : "theme-text-secondary"
+                      }`}
+                    >
+                      {sec}s
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {metadata && metadata.durationSecs > previewDuration && (
+                <div className="flex items-center gap-2.5 text-[11px]">
+                  <span className="theme-text-secondary shrink-0">Scene @</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={maxPreviewSeek}
+                    step={0.5}
+                    disabled={isBusy}
+                    value={Math.min(maxPreviewSeek, previewSeekSecs)}
+                    onChange={(e) => setPreviewSeekSecs(Number(e.target.value))}
+                    className="flex-1 cursor-pointer"
+                  />
+                  <span className="font-mono theme-accent-text shrink-0 min-w-[46px] text-right">
+                    {formatDuration(previewSeekSecs)}
+                  </span>
+                </div>
+              )}
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!metadata || isBusy || isProbing || Boolean(cliPreview.validationError)}
+                  onClick={() => void handleRenderPreview()}
+                  className="flex-1 py-2 px-3 rounded-xl text-xs font-semibold border theme-control disabled:opacity-45 flex items-center justify-center gap-2 transition-all cursor-pointer"
+                >
+                  {activeJob === "preview" ? (
+                    <>
+                      <Loader2 className="w-4 h-4 theme-accent-icon animate-spin" />
+                      Rendering {previewDuration}s Before/After Slice...
+                    </>
+                  ) : (
+                    <>
+                      <Eye className="w-4 h-4 theme-accent-icon" />
+                      Preview {previewDuration}s Before / After
+                    </>
+                  )}
+                </button>
+
+                {previewInfo && previewBeforeUrl && previewAfterUrl && !isBusy && (
+                  <button
+                    type="button"
+                    onClick={() => setPreviewModalOpen(true)}
+                    className="py-2 px-3 rounded-xl text-xs font-semibold border theme-accent-pill cursor-pointer"
+                    title="Re-open the last rendered Before/After comparison slider"
+                  >
+                    Re-open
+                  </button>
+                )}
+              </div>
+            </section>
+
+            {/* 5. Post-Render Completion KPI Summary Card */}
             {completedKpi && (
               <section className="rounded-2xl border theme-accent-box p-4 flex flex-col gap-3 shadow-sm">
                 <div className="flex items-center justify-between gap-2">
@@ -1643,7 +1967,6 @@ export default function App() {
                   )}
                 </div>
 
-                {/* 3 Headline KPI Tiles */}
                 <div className="grid grid-cols-3 gap-2">
                   <div className="rounded-xl theme-panel border p-2.5">
                     <span className="text-[10px] uppercase tracking-wider theme-text-muted block">
@@ -1699,7 +2022,6 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Applied Pipeline Uplift Badges */}
                 {completedKpi.appliedUpgrades.length > 0 && (
                   <div className="flex items-center gap-1.5 flex-wrap pt-1">
                     {completedKpi.appliedUpgrades.map((badge) => (
@@ -1715,7 +2037,7 @@ export default function App() {
               </section>
             )}
 
-            {/* 5. Live GPU Telemetry & Start / Cancel Controls */}
+            {/* 6. Live GPU Telemetry & Start / Cancel Controls */}
             <section className="rounded-2xl border theme-panel p-4 flex flex-col gap-3.5 flex-1 justify-between shadow-xs">
               <div className="flex flex-col gap-3">
                 <div className="flex items-center justify-between">
@@ -1728,9 +2050,11 @@ export default function App() {
                   <span className="text-[11px] font-mono theme-text-muted">
                     {activeJob === "encode"
                       ? "ENCODING ON NVENC"
-                      : activeJob === "estimate"
-                        ? "SAMPLING MIDPOINT"
-                        : "IDLE · READY"}
+                      : activeJob === "preview"
+                        ? "RENDERING PREVIEW"
+                        : activeJob === "estimate"
+                          ? "SAMPLING MIDPOINT"
+                          : "IDLE · READY"}
                   </span>
                 </div>
 

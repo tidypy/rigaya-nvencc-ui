@@ -8,23 +8,28 @@ use std::time::Instant;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
+use tauri::ipc::Response;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 
 use crate::cli_builder::{
     build_nvencc_args, build_preview_response, compute_sample_window, extrapolate_estimated_size,
-    summarize_applied_upgrades, SampleSpec, BYTES_PER_MIB, DEFAULT_SAMPLE_FRAMES,
+    resolve_output_dimensions, summarize_applied_upgrades, SampleSpec, BYTES_PER_MIB,
+    DEFAULT_SAMPLE_FRAMES,
 };
 use crate::models::{
     CliPreviewResponse, EncodeConfig, EncodeFinishedEvent, EncodeLogEvent, JobKind,
-    RateControlMode, SidecarStatus, SizeEstimateResult, VideoMetadata,
+    PreviewRenderResult, RateControlMode, SidecarStatus, SizeEstimateResult, VideoMetadata,
 };
 use crate::telemetry::{
     parse_ffprobe_json, parse_nvencc_progress_line, parse_nvencc_summary_line, split_stderr_lines,
 };
 
 static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 struct ActiveJob {
     job_id: u64,
@@ -100,6 +105,53 @@ impl ProcessManager {
             Ok(Some(job.job_kind))
         } else {
             Ok(None)
+        }
+    }
+}
+
+/// Session-scoped temporary Before/After preview file store; automatically wiped on window close.
+#[derive(Default, Clone)]
+pub struct PreviewStore {
+    files: Arc<Mutex<(Option<PathBuf>, Option<PathBuf>)>>,
+}
+
+impl PreviewStore {
+    pub fn set_pair(&self, before: PathBuf, after: PathBuf) {
+        let mut guard = match self.files.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(old_b) = guard.0.take() {
+            if old_b != before {
+                let _ = fs::remove_file(old_b);
+            }
+        }
+        if let Some(old_a) = guard.1.take() {
+            if old_a != after {
+                let _ = fs::remove_file(old_a);
+            }
+        }
+        *guard = (Some(before), Some(after));
+    }
+
+    pub fn get_before(&self) -> Option<PathBuf> {
+        self.files.lock().ok().and_then(|g| g.0.clone())
+    }
+
+    pub fn get_after(&self) -> Option<PathBuf> {
+        self.files.lock().ok().and_then(|g| g.1.clone())
+    }
+
+    pub fn cleanup_all(&self) {
+        let mut guard = match self.files.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(b) = guard.0.take() {
+            let _ = fs::remove_file(b);
+        }
+        if let Some(a) = guard.1.take() {
+            let _ = fs::remove_file(a);
         }
     }
 }
@@ -259,6 +311,43 @@ pub fn reveal_in_explorer(target_path: String) -> Result<(), String> {
     }
 
     Err(format!("Path does not exist on disk: {trimmed}"))
+}
+
+#[tauri::command]
+pub fn open_in_default_player(store: State<'_, PreviewStore>) -> Result<(), String> {
+    let path = store
+        .get_after()
+        .ok_or_else(|| "No rendered preview clip is currently available.".to_string())?;
+
+    if !path.exists() {
+        return Err("Rendered preview file was already cleaned up.".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let win_path = path.to_string_lossy().replace('/', "\\");
+        std::process::Command::new("cmd.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .raw_arg(format!("/C start \"\" \"{win_path}\""))
+            .spawn()
+            .map_err(|e| format!("Failed to launch default video player: {e}"))?;
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn read_preview_video(store: State<'_, PreviewStore>, slot: String) -> Result<Response, String> {
+    let target = match slot.as_str() {
+        "before" => store.get_before(),
+        "after" => store.get_after(),
+        _ => return Err("Invalid preview slot (expected 'before' or 'after').".to_string()),
+    }
+    .ok_or_else(|| "Preview video file not generated yet.".to_string())?;
+
+    let bytes = fs::read(&target)
+        .map_err(|e| format!("Failed to read preview video {}: {e}", target.display()))?;
+    Ok(Response::new(bytes))
 }
 
 #[tauri::command]
@@ -426,6 +515,150 @@ async fn execute_nvencc_pipeline(
 }
 
 #[tauri::command]
+pub async fn render_preview(
+    app: AppHandle,
+    state: State<'_, ProcessManager>,
+    preview_store: State<'_, PreviewStore>,
+    config: EncodeConfig,
+    seek_secs: f64,
+    duration_secs: f64,
+) -> Result<PreviewRenderResult, String> {
+    let total_dur = config.source_duration_secs.unwrap_or(0.0);
+    if total_dur <= 0.0 {
+        return Err("Drop and inspect a valid video clip before rendering a preview.".to_string());
+    }
+
+    let src_w = config.source_width.unwrap_or(1920);
+    let src_h = config.source_height.unwrap_or(1080);
+    let src_fps = config.source_fps.unwrap_or(24.0).max(1.0);
+
+    let clamped_dur = duration_secs.clamp(1.0, 12.0).min(total_dur.max(0.5));
+    let max_seek = (total_dur - clamped_dur).max(0.0);
+    let safe_seek = seek_secs.clamp(0.0, max_seek);
+    let input_frames = ((clamped_dur * src_fps).round() as u32).max(1);
+
+    let pid = std::process::id();
+    let seq = NEXT_JOB_ID.fetch_add(1, Ordering::SeqCst);
+    let before_path = env::temp_dir().join(format!("rigaya_preview_before_{pid}_{seq}.mp4"));
+    let after_path = env::temp_dir().join(format!("rigaya_preview_after_{pid}_{seq}.mp4"));
+
+    // 1. Cut near-lossless H.264 "Before" reference MP4 slice with short GOP for instant frame scrubbing
+    let mut before_args: Vec<String> = Vec::with_capacity(24);
+    before_args.push("--avhw".to_string());
+    if safe_seek > 0.0 {
+        before_args.push("--seek".to_string());
+        before_args.push(format!("{safe_seek:.2}"));
+    }
+    before_args.push("--frames".to_string());
+    before_args.push(input_frames.to_string());
+    before_args.push("-i".to_string());
+    before_args.push(config.input_path.trim().to_string());
+    before_args.push("--codec".to_string());
+    before_args.push("h264".to_string());
+    before_args.push("--preset".to_string());
+    before_args.push("p1".to_string());
+    before_args.push("--qvbr".to_string());
+    before_args.push("14".to_string());
+    before_args.push("--gop-len".to_string());
+    before_args.push("12".to_string());
+    before_args.push("--colormatrix".to_string());
+    before_args.push("auto".to_string());
+    before_args.push("--colorprim".to_string());
+    before_args.push("auto".to_string());
+    before_args.push("--transfer".to_string());
+    before_args.push("auto".to_string());
+    before_args.push("--colorrange".to_string());
+    before_args.push("auto".to_string());
+    before_args.push("-o".to_string());
+    before_args.push(before_path.to_string_lossy().to_string());
+
+    let manager = state.inner().clone();
+    let b_stats = execute_nvencc_pipeline(
+        &app,
+        &manager,
+        before_args,
+        JobKind::Preview,
+        Some(input_frames as u64),
+    )
+    .await?;
+
+    if b_stats.was_cancelled {
+        let _ = fs::remove_file(&before_path);
+        return Err("Preview render cancelled by user.".to_string());
+    }
+
+    // 2. Render "After" MP4 slice through the exact active RTX GPU pipeline
+    let mut after_cfg = config.clone();
+    after_cfg.output_path = after_path.to_string_lossy().to_string();
+
+    let (after_args, _) = build_nvencc_args(
+        &after_cfg,
+        Some(SampleSpec {
+            seek_secs: safe_seek,
+            frames: input_frames,
+            short_gop: true,
+        }),
+    )?;
+
+    let expected_after_frames = if after_cfg.frame_doubling_enabled {
+        (input_frames as u64) * 2
+    } else {
+        input_frames as u64
+    };
+
+    let a_stats = match execute_nvencc_pipeline(
+        &app,
+        &manager,
+        after_args,
+        JobKind::Preview,
+        Some(expected_after_frames),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = fs::remove_file(&before_path);
+            let _ = fs::remove_file(&after_path);
+            return Err(err);
+        }
+    };
+
+    if a_stats.was_cancelled {
+        let _ = fs::remove_file(&before_path);
+        let _ = fs::remove_file(&after_path);
+        return Err("Preview render cancelled by user.".to_string());
+    }
+
+    let after_bytes = after_path
+        .metadata()
+        .map_err(|e| format!("Failed to read rendered preview output: {e}"))?
+        .len();
+    let after_size_mb = ((after_bytes as f64) / BYTES_PER_MIB * 100.0).round() / 100.0;
+
+    let (after_w, after_h) = resolve_output_dimensions(&after_cfg).unwrap_or((src_w, src_h));
+    let after_fps = if after_cfg.frame_doubling_enabled {
+        src_fps * 2.0
+    } else {
+        src_fps
+    };
+
+    preview_store.set_pair(before_path, after_path.clone());
+
+    Ok(PreviewRenderResult {
+        seek_secs: (safe_seek * 100.0).round() / 100.0,
+        duration_secs: (clamped_dur * 100.0).round() / 100.0,
+        before_width: src_w,
+        before_height: src_h,
+        before_fps: src_fps,
+        after_width: after_w,
+        after_height: after_h,
+        after_fps,
+        after_size_mb,
+        after_path: after_path.to_string_lossy().to_string(),
+    })
+}
+
+#[tauri::command]
 pub async fn estimate_size(
     app: AppHandle,
     state: State<'_, ProcessManager>,
@@ -456,6 +689,7 @@ pub async fn estimate_size(
         Some(SampleSpec {
             seek_secs,
             frames: sample_frames,
+            short_gop: false,
         }),
     )?;
 
@@ -521,7 +755,7 @@ pub async fn estimate_size(
         sample_duration_secs: (actual_sample_secs * 100.0).round() / 100.0,
         seek_midpoint_secs: (seek_secs * 100.0).round() / 100.0,
         sample_frames,
-        estimated_video_kbps: (est_kbps * 10.0).round() / 100.0 * 10.0,
+        estimated_video_kbps: (est_kbps * 10.0).round() / 10.0,
     };
 
     let _ = app.emit(

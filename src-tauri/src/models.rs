@@ -68,7 +68,7 @@ pub struct EncodeConfig {
     pub input_path: String,
     pub output_path: String,
 
-    /// Optional probed source metadata for 1x native VSR passthrough & KPI calculation
+    /// Optional probed source metadata for 1x native VSR passthrough, aspect-locked resize & KPIs
     pub source_width: Option<u32>,
     pub source_height: Option<u32>,
     pub source_duration_secs: Option<f64>,
@@ -87,7 +87,10 @@ pub struct EncodeConfig {
     pub vsr_mode: VsrMode,
     pub vsr_strength: f64,
 
-    pub upscale_1440p: bool,
+    /// Resolution resize: false = 1x Native Improve & Passthrough (default),
+    /// true = resize to `target_res_tier` (720, 1080, 1440, 2160) with aspect-locked even dimensions
+    pub resize_enabled: bool,
+    pub target_res_tier: u32,
 
     pub mpdecimate_enabled: bool,
 
@@ -103,13 +106,15 @@ pub struct EncodeConfig {
 }
 
 /// CLI preview response returned to the UI so the frontend always displays
-/// the exact Rust-assembled NVEncC64 command string and computed video bitrate.
+/// the exact Rust-assembled NVEncC64 command string, computed video bitrate, and output dimensions.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CliPreviewResponse {
     pub args: Vec<String>,
     pub command_line: String,
     pub computed_video_kbps: Option<u32>,
+    pub output_width: Option<u32>,
+    pub output_height: Option<u32>,
     pub validation_error: Option<String>,
 }
 
@@ -127,12 +132,29 @@ pub struct SizeEstimateResult {
     pub estimated_video_kbps: f64,
 }
 
+/// Metadata returned when a 5–10s Before/After comparison preview render completes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewRenderResult {
+    pub seek_secs: f64,
+    pub duration_secs: f64,
+    pub before_width: u32,
+    pub before_height: u32,
+    pub before_fps: f64,
+    pub after_width: u32,
+    pub after_height: u32,
+    pub after_fps: f64,
+    pub after_size_mb: f64,
+    pub after_path: String,
+}
+
 /// Kind of active NVEncC64 job for UI telemetry routing.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum JobKind {
     Encode,
     Estimate,
+    Preview,
 }
 
 /// Live stderr telemetry emitted on `"encode-progress"`.

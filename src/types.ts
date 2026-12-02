@@ -2,7 +2,8 @@ export type RateControlMode = "target_size" | "qvbr";
 export type VsrMode = "quality4" | "streaming_ultra";
 export type FrameGenBackend = "ofa_fruc" | "nvvfx_framegen";
 export type SharpenFilter = "cas" | "detail_sharpen";
-export type JobKind = "encode" | "estimate";
+export type JobKind = "encode" | "estimate" | "preview";
+export type ResTier = 720 | 1080 | 1440 | 2160;
 
 export interface VideoMetadata {
   filePath: string;
@@ -38,7 +39,8 @@ export interface EncodeConfig {
   vsrEnabled: boolean;
   vsrMode: VsrMode;
   vsrStrength: number;
-  upscale1440p: boolean;
+  resizeEnabled: boolean;
+  targetResTier: ResTier;
   mpdecimateEnabled: boolean;
   frameDoublingEnabled: boolean;
   frameGenBackend: FrameGenBackend;
@@ -53,6 +55,8 @@ export interface CliPreviewResponse {
   args: string[];
   commandLine: string;
   computedVideoKbps: number | null;
+  outputWidth: number | null;
+  outputHeight: number | null;
   validationError: string | null;
 }
 
@@ -65,6 +69,19 @@ export interface SizeEstimateResult {
   seekMidpointSecs: number;
   sampleFrames: number;
   estimatedVideoKbps: number;
+}
+
+export interface PreviewRenderResult {
+  seekSecs: number;
+  durationSecs: number;
+  beforeWidth: number;
+  beforeHeight: number;
+  beforeFps: number;
+  afterWidth: number;
+  afterHeight: number;
+  afterFps: number;
+  afterSizeMb: number;
+  afterPath: string;
 }
 
 export interface EncodeProgressEvent {

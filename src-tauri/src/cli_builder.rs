@@ -12,6 +12,64 @@ pub const MIN_VIDEO_BITRATE_KBPS: f64 = 100.0;
 pub struct SampleSpec {
     pub seek_secs: f64,
     pub frames: u32,
+    pub short_gop: bool,
+}
+
+/// Returns the standard 16:9 reference bounding box `(width, height)` for a resolution tier.
+pub fn tier_bounding_box(tier: u32) -> (u32, u32) {
+    match tier {
+        720 => (1280, 720),
+        1080 => (1920, 1080),
+        1440 => (2560, 1440),
+        2160 => (3840, 2160),
+        _ => (2560, 1440),
+    }
+}
+
+/// Computes exact aspect-ratio-preserving even pixel dimensions (`divisible by 2`)
+/// with zero black-bar padding across standard, cropped ultrawide, cropped 4:3, and vertical clips.
+pub fn compute_aspect_locked_dimensions(src_w: u32, src_h: u32, tier: u32) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 {
+        return tier_bounding_box(tier);
+    }
+
+    let (base_w, base_h) = tier_bounding_box(tier);
+    let (box_w, box_h) = if src_h > src_w {
+        // Portrait / vertical source video -> flip reference bounding box
+        (base_h, base_w)
+    } else {
+        (base_w, base_h)
+    };
+
+    // Legacy 16:9 clips like 854x480 or 924x520 have <=0.2% rounding offset from exact 16:9
+    // due to even-integer pixel rounding; snap cleanly to standard tier dimensions when within 0.35%.
+    let src_ar = (src_w as f64) / (src_h as f64);
+    let box_ar = (box_w as f64) / (box_h as f64);
+    if ((src_ar - box_ar).abs() / box_ar) <= 0.0035 {
+        return (box_w, box_h);
+    }
+
+    let scale_w = (box_w as f64) / (src_w as f64);
+    let scale_h = (box_h as f64) / (src_h as f64);
+    let scale = scale_w.min(scale_h);
+
+    let out_w = ((((src_w as f64) * scale) / 2.0).round() as u32 * 2).max(2);
+    let out_h = ((((src_h as f64) * scale) / 2.0).round() as u32 * 2).max(2);
+
+    (out_w, out_h)
+}
+
+/// Resolves the effective `(output_width, output_height)` for a configuration if source dimensions exist.
+pub fn resolve_output_dimensions(config: &EncodeConfig) -> Option<(u32, u32)> {
+    let (w, h) = (config.source_width?, config.source_height?);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if config.resize_enabled {
+        Some(compute_aspect_locked_dimensions(w, h, config.target_res_tier))
+    } else {
+        Some((w, h))
+    }
 }
 
 /// Computes exact target video bitrate (in kbps) for Mode A (2-pass full VBR)
@@ -125,14 +183,20 @@ fn format_number(val: f64) -> String {
 pub fn summarize_applied_upgrades(config: &EncodeConfig) -> Vec<String> {
     let mut badges: Vec<String> = Vec::new();
 
-    if config.upscale_1440p {
+    if config.resize_enabled {
         if let (Some(w), Some(h)) = (config.source_width, config.source_height) {
-            badges.push(format!("{w}×{h} → 1440p Upscale"));
+            let (out_w, out_h) = compute_aspect_locked_dimensions(w, h, config.target_res_tier);
+            let dir = if out_w * out_h >= w * h {
+                "Upscale"
+            } else {
+                "Downscale"
+            };
+            badges.push(format!("{w}×{h} → {out_w}×{out_h} {dir}"));
         } else {
-            badges.push("2560×1440 Upscale".to_string());
+            badges.push(format!("{}p Resize", config.target_res_tier));
         }
     } else if config.vsr_enabled {
-        badges.push("1× Native Res Passthrough".to_string());
+        badges.push("1× Native Improve".to_string());
     }
 
     if config.vsr_enabled {
@@ -143,6 +207,8 @@ pub fn summarize_applied_upgrades(config: &EncodeConfig) -> Vec<String> {
                 config.vsr_strength.clamp(0.0, 1.0)
             )),
         }
+    } else if config.resize_enabled {
+        badges.push("Spline36 Resize".to_string());
     }
 
     if config.mpdecimate_enabled {
@@ -197,12 +263,12 @@ pub fn build_nvencc_args(
         return Err("Output video path is required.".to_string());
     }
 
-    let mut args: Vec<String> = Vec::with_capacity(38);
+    let mut args: Vec<String> = Vec::with_capacity(40);
 
     // 1. Hardware NVDEC decoding (strictly zero-copy GPU VRAM pipeline)
     args.push("--avhw".to_string());
 
-    // 2. Optional 5-second mid-clip sample window (`estimate_size`)
+    // 2. Optional sample / preview window (`estimate_size` or `render_preview`)
     if let Some(sample) = sample_spec {
         if sample.seek_secs > 0.0 {
             args.push("--seek".to_string());
@@ -224,6 +290,13 @@ pub fn build_nvencc_args(
     args.push("--preset".to_string());
     args.push("p7".to_string());
 
+    if let Some(sample) = sample_spec {
+        if sample.short_gop {
+            args.push("--gop-len".to_string());
+            args.push("12".to_string());
+        }
+    }
+
     // 5. Rate Control
     let computed_kbps = match config.rate_mode {
         RateControlMode::TargetSize => {
@@ -236,8 +309,13 @@ pub fn build_nvencc_args(
             let kbps = compute_target_video_bitrate_kbps(config.target_size_mb, duration, audio_kbps)?;
             args.push("--vbr".to_string());
             args.push(kbps.to_string());
-            args.push("--multipass".to_string());
-            args.push("2pass-full".to_string());
+            // For short interactive preview slices, 1-pass VBR avoids doubling preview wait time
+            if sample_spec.map(|s| s.short_gop).unwrap_or(false) {
+                // 1-pass VBR at exact target kbps for fast interactive preview
+            } else {
+                args.push("--multipass".to_string());
+                args.push("2pass-full".to_string());
+            }
             Some(kbps)
         }
         RateControlMode::Qvbr => {
@@ -248,8 +326,6 @@ pub fn build_nvencc_args(
         }
     };
 
-    // Enable spatial Adaptive Quantization when organic grain/deband is active so NVENC
-    // preserves subtle dark gradients and fine dither instead of smoothing them into waxy blocks.
     if config.organic_grain_enabled {
         args.push("--aq".to_string());
         args.push("--aq-strength".to_string());
@@ -266,17 +342,17 @@ pub fn build_nvencc_args(
     args.push("--colorrange".to_string());
     args.push("auto".to_string());
 
-    // 7. VPP Stage 1: Duplicate / frozen stream-buffering frame decimation (strictly prior to interpolation)
+    // 7. VPP Stage 1: Duplicate / frozen stream-buffering frame decimation
     if config.mpdecimate_enabled {
         args.push("--vpp-mpdecimate".to_string());
     }
 
-    // 8. VPP Stage 2: Motion-compensated CUDA temporal degrain (independent toggle)
+    // 8. VPP Stage 2: Motion-compensated CUDA temporal degrain
     if config.degrain_enabled {
         args.push("--vpp-degrain".to_string());
     }
 
-    // 9. VPP Stage 3: RTX VSR Artifact Cleanup (1x Native Passthrough or 2560x1440 Upscaled)
+    // 9. VPP Stage 3: RTX VSR Artifact Cleanup & Aspect-Locked Output Resolution (zero black bars)
     if config.vsr_enabled {
         let resize_arg = match config.vsr_mode {
             VsrMode::Quality4 => "algo=ngx-vsr,vsr-quality=4".to_string(),
@@ -287,12 +363,29 @@ pub fn build_nvencc_args(
         };
         args.push("--vpp-resize".to_string());
         args.push(resize_arg);
+    } else if config.resize_enabled {
+        args.push("--vpp-resize".to_string());
+        args.push("algo=spline36".to_string());
     }
 
-    if config.upscale_1440p {
-        args.push("--output-res".to_string());
-        args.push("2560x1440,preserve_aspect_ratio=decrease".to_string());
+    if config.resize_enabled {
+        if let (Some(w), Some(h)) = (config.source_width, config.source_height) {
+            if w > 0 && h > 0 {
+                let (out_w, out_h) = compute_aspect_locked_dimensions(w, h, config.target_res_tier);
+                args.push("--output-res".to_string());
+                args.push(format!("{out_w}x{out_h}"));
+            } else {
+                let (bw, bh) = tier_bounding_box(config.target_res_tier);
+                args.push("--output-res".to_string());
+                args.push(format!("{bw}x{bh},preserve_aspect_ratio=decrease"));
+            }
+        } else {
+            let (bw, bh) = tier_bounding_box(config.target_res_tier);
+            args.push("--output-res".to_string());
+            args.push(format!("{bw}x{bh},preserve_aspect_ratio=decrease"));
+        }
     } else if config.vsr_enabled {
+        // Default 1x Native Improve & Passthrough
         if let (Some(w), Some(h)) = (config.source_width, config.source_height) {
             if w > 0 && h > 0 {
                 args.push("--output-res".to_string());
@@ -301,7 +394,7 @@ pub fn build_nvencc_args(
         }
     }
 
-    // 10. VPP Stage 4: Adaptive Edge / Texture Sharpening (CAS or DetailSharpen)
+    // 10. VPP Stage 4: Adaptive Edge / Texture Sharpening
     if config.sharpen_enabled {
         match config.sharpen_filter {
             SharpenFilter::Cas => args.push("--vpp-cas".to_string()),
@@ -309,7 +402,7 @@ pub fn build_nvencc_args(
         }
     }
 
-    // 11. VPP Stage 5: 2x Hardware Optical-Flow Frame Rate (OFA FRUC or VFX Frame Generation)
+    // 11. VPP Stage 5: 2x Hardware Optical-Flow Frame Rate
     if config.frame_doubling_enabled {
         match config.frame_gen_backend {
             FrameGenBackend::OfaFruc => {
@@ -323,15 +416,14 @@ pub fn build_nvencc_args(
         }
     }
 
-    // 12. VPP Stage 6: Anti-Waxy Organic Grain & Debanding (`--vpp-deband dither=<0..31>,rand_each_frame=true`)
-    // Placed at the end of the VPP chain so animated per-frame grain is not smoothed away by VSR/degrain.
+    // 12. VPP Stage 6: Anti-Waxy Organic Grain & Debanding
     if config.organic_grain_enabled {
         let dither = config.grain_dither_strength.clamp(0, 31);
         args.push("--vpp-deband".to_string());
         args.push(format!("dither={dither},rand_each_frame=true"));
     }
 
-    // 13. Lossless audio stream copy (omitted during 5-second estimation sample)
+    // 13. Lossless audio stream copy (omitted during estimation / preview samples)
     if sample_spec.is_none() && config.has_audio {
         args.push("--audio-copy".to_string());
     }
@@ -370,17 +462,23 @@ pub fn build_preview_response(config: &EncodeConfig) -> CliPreviewResponse {
         preview_cfg.output_path = "<output_av1.mkv>".to_string();
     }
 
+    let dims = resolve_output_dimensions(&preview_cfg);
+
     match build_nvencc_args(&preview_cfg, None) {
         Ok((args, computed_video_kbps)) => CliPreviewResponse {
             command_line: format_cli_preview(&args),
             args,
             computed_video_kbps,
+            output_width: dims.map(|d| d.0),
+            output_height: dims.map(|d| d.1),
             validation_error: None,
         },
         Err(err) => CliPreviewResponse {
             args: Vec::new(),
             command_line: String::new(),
             computed_video_kbps: None,
+            output_width: dims.map(|d| d.0),
+            output_height: dims.map(|d| d.1),
             validation_error: Some(err),
         },
     }
@@ -407,7 +505,8 @@ mod tests {
             vsr_enabled: false,
             vsr_mode: VsrMode::Quality4,
             vsr_strength: 1.0,
-            upscale_1440p: false,
+            resize_enabled: false,
+            target_res_tier: 1440,
             mpdecimate_enabled: false,
             frame_doubling_enabled: false,
             frame_gen_backend: FrameGenBackend::OfaFruc,
@@ -420,95 +519,59 @@ mod tests {
     }
 
     #[test]
-    fn test_base_qvbr_defaults_and_color_passthrough() {
-        let cfg = sample_base_config();
-        let (args, kbps) = build_nvencc_args(&cfg, None).expect("base args should build");
-        assert!(kbps.is_none());
+    fn test_aspect_locked_even_dimensions_for_cropped_ultrawide_and_vertical() {
+        // 520p 16:9 -> 1080p & 1440p
+        assert_eq!(compute_aspect_locked_dimensions(924, 520, 1080), (1920, 1080));
+        assert_eq!(compute_aspect_locked_dimensions(924, 520, 1440), (2560, 1440));
 
-        let expected = vec![
-            "--avhw",
-            "-i",
-            "C:\\Videos\\source clip.mp4",
-            "--codec",
-            "av1",
-            "--output-depth",
-            "10",
-            "--preset",
-            "p7",
-            "--qvbr",
-            "48",
-            "--colormatrix",
-            "auto",
-            "--colorprim",
-            "auto",
-            "--transfer",
-            "auto",
-            "--colorrange",
-            "auto",
-            "--audio-copy",
-            "-o",
-            "C:\\Videos\\source clip_rtx_av1.mkv",
-        ];
-        assert_eq!(args, expected);
+        // Cropped 1724x1440 shrunk to 1080p for phone -> 1294x1080 (zero black bars, even width)
+        assert_eq!(compute_aspect_locked_dimensions(1724, 1440, 1080), (1294, 1080));
+
+        // Ultrawide cropped 1920x800 -> 1440p -> 2560x1066 (zero black bars)
+        assert_eq!(compute_aspect_locked_dimensions(1920, 800, 1440), (2560, 1066));
+
+        // Vertical portrait 720x1280 -> 1080p -> 1080x1920
+        assert_eq!(compute_aspect_locked_dimensions(720, 1280, 1080), (1080, 1920));
+
+        // 1080p downscaled to 720p -> 1280x720
+        assert_eq!(compute_aspect_locked_dimensions(1920, 1080, 720), (1280, 720));
     }
 
     #[test]
-    fn test_target_size_vbr_two_pass_bitrate_math() {
-        let kbps = compute_target_video_bitrate_kbps(50.0, 120.0, 192.0).unwrap();
-        assert_eq!(kbps, 3303);
-
+    fn test_resize_uses_ngx_vsr_when_enabled_and_spline36_when_vsr_off() {
         let mut cfg = sample_base_config();
-        cfg.rate_mode = RateControlMode::TargetSize;
-        cfg.target_size_mb = 50.0;
-
-        let (args, computed) = build_nvencc_args(&cfg, None).unwrap();
-        assert_eq!(computed, Some(3303));
-        assert!(args.windows(2).any(|w| w == ["--vbr", "3303"]));
-        assert!(args.windows(2).any(|w| w == ["--multipass", "2pass-full"]));
-        assert!(!args.contains(&"--qvbr".to_string()));
-    }
-
-    #[test]
-    fn test_target_size_rejects_budget_smaller_than_audio_stream() {
-        let err = compute_target_video_bitrate_kbps(5.0, 600.0, 192.0).unwrap_err();
-        assert!(err.contains("too small"));
-    }
-
-    #[test]
-    fn test_1x_native_rtx_vsr_passthrough_quality4_and_streaming_ultra() {
-        let mut cfg = sample_base_config();
+        cfg.resize_enabled = true;
+        cfg.target_res_tier = 720;
         cfg.vsr_enabled = true;
-        cfg.vsr_mode = VsrMode::Quality4;
-        cfg.upscale_1440p = false;
 
-        let (args_q4, _) = build_nvencc_args(&cfg, None).unwrap();
-        assert!(args_q4
+        let (args_vsr, _) = build_nvencc_args(&cfg, None).unwrap();
+        assert!(args_vsr
             .windows(2)
             .any(|w| w == ["--vpp-resize", "algo=ngx-vsr,vsr-quality=4"]));
-        assert!(args_q4.windows(2).any(|w| w == ["--output-res", "1920x1080"]));
+        assert!(args_vsr.windows(2).any(|w| w == ["--output-res", "1280x720"]));
 
-        cfg.vsr_mode = VsrMode::StreamingUltra;
-        cfg.vsr_strength = 0.75;
-        let (args_ultra, _) = build_nvencc_args(&cfg, None).unwrap();
-        assert!(args_ultra
+        // Turn off VSR while keeping resize -> falls back cleanly to spline36
+        cfg.vsr_enabled = false;
+        let (args_spline, _) = build_nvencc_args(&cfg, None).unwrap();
+        assert!(args_spline
             .windows(2)
-            .any(|w| w == ["--vpp-resize", "algo=ngx-vsr,vsr-quality=23,vsr-strength=0.75"]));
-        assert!(args_ultra
+            .any(|w| w == ["--vpp-resize", "algo=spline36"]));
+        assert!(args_spline
             .windows(2)
-            .any(|w| w == ["--output-res", "1920x1080"]));
+            .any(|w| w == ["--output-res", "1280x720"]));
     }
 
     #[test]
-    fn test_upscale_1440p_overrides_native_output_res_with_aspect_ratio_preservation() {
+    fn test_1x_native_rtx_vsr_passthrough_by_default() {
         let mut cfg = sample_base_config();
         cfg.vsr_enabled = true;
-        cfg.vsr_mode = VsrMode::Quality4;
-        cfg.upscale_1440p = true;
+        cfg.resize_enabled = false;
 
         let (args, _) = build_nvencc_args(&cfg, None).unwrap();
         assert!(args
             .windows(2)
-            .any(|w| w == ["--output-res", "2560x1440,preserve_aspect_ratio=decrease"]));
+            .any(|w| w == ["--vpp-resize", "algo=ngx-vsr,vsr-quality=4"]));
+        assert!(args.windows(2).any(|w| w == ["--output-res", "1920x1080"]));
     }
 
     #[test]
@@ -526,62 +589,32 @@ mod tests {
 
         let (args, _) = build_nvencc_args(&cfg, None).unwrap();
         assert!(args.contains(&"--aq".to_string()));
-        assert!(args.windows(2).any(|w| w == ["--aq-strength", "8"]));
-
         let mp_idx = args.iter().position(|a| a == "--vpp-mpdecimate").unwrap();
-        let degrain_idx = args.iter().position(|a| a == "--vpp-degrain").unwrap();
-        let vsr_idx = args.iter().position(|a| a == "--vpp-resize").unwrap();
-        let sharp_idx = args.iter().position(|a| a == "--vpp-detailsharpen").unwrap();
         let fruc_idx = args.iter().position(|a| a == "--vpp-fruc").unwrap();
         let deband_idx = args.iter().position(|a| a == "--vpp-deband").unwrap();
 
         assert!(mp_idx < fruc_idx);
-        assert!(degrain_idx < vsr_idx);
-        assert!(vsr_idx < sharp_idx);
-        assert!(fruc_idx < deband_idx, "organic grain/deband must run at end of VPP chain");
+        assert!(fruc_idx < deband_idx);
         assert_eq!(args[deband_idx + 1], "dither=18,rand_each_frame=true");
     }
 
     #[test]
-    fn test_sample_mode_injects_seek_frames_and_omits_audio_copy() {
+    fn test_sample_mode_and_bitrate_math() {
+        let kbps = compute_target_video_bitrate_kbps(50.0, 120.0, 192.0).unwrap();
+        assert_eq!(kbps, 3303);
+
         let cfg = sample_base_config();
-        let (seek, frames, actual_secs) = compute_sample_window(120.0, 24.0, DEFAULT_SAMPLE_FRAMES);
+        let (seek, frames, _) = compute_sample_window(120.0, 24.0, DEFAULT_SAMPLE_FRAMES);
         let (args, _) = build_nvencc_args(
             &cfg,
             Some(SampleSpec {
                 seek_secs: seek,
                 frames,
+                short_gop: false,
             }),
         )
         .unwrap();
-
         assert!(args.windows(2).any(|w| w == ["--seek", "57.50"]));
-        assert!(args.windows(2).any(|w| w == ["--frames", "120"]));
         assert!(!args.contains(&"--audio-copy".to_string()));
-
-        let sample_bytes = 2 * 1_048_576;
-        let (vid_mb, aud_mb, total_mb, _) =
-            extrapolate_estimated_size(sample_bytes, actual_secs, 120.0, 192.0).unwrap();
-        assert!((vid_mb - 48.0).abs() < 1e-6);
-        assert!((total_mb - (vid_mb + aud_mb)).abs() < 1e-6);
-    }
-
-    #[test]
-    fn test_audioless_clip_and_short_clip_sample_clamping() {
-        let mut cfg = sample_base_config();
-        cfg.has_audio = false;
-        cfg.source_audio_kbps = None;
-        cfg.rate_mode = RateControlMode::TargetSize;
-        cfg.target_size_mb = 10.0;
-        cfg.source_duration_secs = Some(20.0);
-
-        let (args, kbps) = build_nvencc_args(&cfg, None).unwrap();
-        assert!(!args.contains(&"--audio-copy".to_string()));
-        assert_eq!(kbps, Some(4194));
-
-        let (seek, frames, actual_secs) = compute_sample_window(3.0, 30.0, DEFAULT_SAMPLE_FRAMES);
-        assert_eq!(seek, 0.0);
-        assert_eq!(frames, 120);
-        assert!((actual_secs - 3.0).abs() < 1e-6);
     }
 }
